@@ -187,3 +187,103 @@ untested and is the open question.
 unconditionally in `VPhoneVirtualMachine.makeConfiguration`, so every machine
 on a bundle built from that tree gets it. Gating it behind a per-machine
 option is unfinished.
+
+## Host key provisioning
+
+The guest's identity stack is inert without a host key. `GuestHasHostKey()`
+reads the `HostKey` property of `AppleVirtualPlatformARMPE`, and on a vphone
+machine that property never appears, so every identity operation returns empty.
+
+The kernel never publishes `HostKey` on either platform — the string does not
+occur in the iOS kernelcache or in macOS's `BootKernelExtensions.kc`. It is
+written by guest userland, which iOS does not ship.
+
+### Where the host key comes from
+
+Minting runs over the mach service
+`com.apple.AppleVirtualPlatform.SystemService` (`ServiceType = System`, present
+and running on a stock Mac). The host's own nested error spells the sequence
+out:
+
+```
+Failed to get current host key.
+ └─ Failed to lock new HostKey.
+     └─ Failed to get nonce.
+         └─ connection to service named com.apple.AppleVirtualPlatform.SystemService
+```
+
+so it is: get a locking nonce, lock a new host key, then read the current one.
+`AppleVirtualPlatformSystemService.xpc` exposes exactly that —
+`getLockingNonceWithReply:`, `lockWithHostKeyData:signature:reply:`,
+`[hostKey verifyData:nonce signature:signature error:]`.
+
+The connection is refused for an ordinary process. `vphone-vm` reaches it once
+its entitlements include `com.apple.private.AppleVirtualPlatformIdentity`;
+without that the call fails with `NSCocoaErrorDomain 4097`.
+
+With the entitlement, minting works:
+
+```
+[[AppleVirtualPlatformHostKeyData alloc] initWithMaxDataSize:4096
+                                                      chipID:0xFE01
+                                                        ecid:<guest ECID>
+                                                       error:&err]
+→ currentHostKey      ok
+→ dataRepresentation  475 bytes
+```
+
+`AppleVirtualPlatformHostKeyData` carries `initWithMaxDataSize:chipID:ecid:error:`,
+`initWithDataRepresentation:maxDataSize:chipID:ecid:updatedDataRepresentation:error:`,
+`currentHostKey` and `dataRepresentation`; `AppleVirtualPlatformHostKey` carries
+`initWithError:`, `initWithDataRepresentation:error:`,
+`dataRepresentationWithError:`, `hostKey` and `uniqueDeviceIdentifier`. The key
+is bound to a specific guest by chip ID and ECID.
+
+### How the host plugin obtains it
+
+`-[AppleVirtualPlatformHostKey initWithDataRepresentation:error:]` has exactly
+one caller in the plugin: the message dispatcher's case 3, that is
+`setGuestIdentity`.
+
+```c
+data = [NSData initWithBytes:*(u64 *)(req + 12) length:*(u64 *)(req + 20)];
+if ([data length])
+    self->_hostKey = [[AppleVirtualPlatformHostKey alloc]
+                         initWithDataRepresentation:data error:0];
+```
+
+The buffer of the type 3 message *is* the host key data. A guest that has a
+`HostKey` property echoes it back to the host, and that is how the plugin comes
+to hold `_hostKey`. Until it does, type 3 fails at
+`AppleVirtualPlatformHostKey.mm:92` and the handler logs
+`Ignoring unsupported message (subsystem 4 messageType 3)`, which is misleading:
+the type is handled, it just has no key.
+
+### Open problem
+
+Sending our own minted 475-byte representation as the type 3 buffer is accepted
+and routed, but the plugin still ends with `_hostKey` nil at
+`AppleVirtualPlatformIdentityUtils.mm:329`. That function rebuilds the key from
+the blob with `SecKeyCreateWithData` over
+`kSecAttrTokenIDSecureEnclave` / `kSecAttrTokenOID` and
+`kSecUseSystemKeychainAlways`, then `AppleVirtualPlatformValidateKey`.
+
+The same blob reconstructs correctly inside `vphone-vm`, so the wire format is
+right and the obstacle is access to, or binding of, the Secure Enclave key
+itself: either the minted key belongs to the minting process, or the plugin
+cannot reach that system keychain item (access group `avp-host-identities`).
+Deciding between those is the next step.
+
+### Notes
+
+Reading the host side needs unredacted logging. `log config --mode
+private_data:on` is rejected on macOS 26; write
+`/Library/Preferences/Logging/com.apple.system.logging.plist` with
+`Enable-Logging` and `Enable-Private-Data` and `killall -9 logd` instead, which
+is what rpc-project's `set_unredacted_logs` does for a device. Killing `logd`
+silences any process that was already running, so the VM has to be restarted
+before its plugin logs again.
+
+A guest probe signed with entitlements gets a restricted filesystem view:
+`fopen` on a path under `/var/root` returns `ENOENT` as root even though the
+file is there. Pass payloads as hex arguments instead.

@@ -630,6 +630,109 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
     // MARK: - Start
 
     @MainActor
+    /// Probe: ask the host to mint an AVP host key. The guest's identity stack is
+    /// dead without one (`_hostKey` nil on the host side), and this process holds
+    /// the strong-identity sandbox extension that reaches the issuing XPC service.
+    static func hkLog(_ m: String) {
+        let line = "[hostkey] " + m + "\n"
+        let path = "/tmp/vphone-hostkey.log"
+        if let fh = FileHandle(forWritingAtPath: path) {
+            fh.seekToEndOfFile(); fh.write(Data(line.utf8)); try? fh.close()
+        } else {
+            try? Data(line.utf8).write(to: URL(fileURLWithPath: path))
+        }
+    }
+
+    static func probeHostKeyProvisioning(ecid: UInt64) {
+        let paths = [
+            "/System/Library/PrivateFrameworks/AppleVirtualPlatform.framework/AppleVirtualPlatform",
+            "/System/Library/PrivateFrameworks/AppleVirtualPlatform.framework/Versions/A/AppleVirtualPlatform",
+        ]
+        var handle: UnsafeMutableRawPointer?
+        for p in paths where handle == nil { handle = dlopen(p, RTLD_NOW) }
+        guard let h = handle else {
+            hkLog("dlopen failed: \(String(cString: dlerror()))")
+            return
+        }
+        typealias HasFn = @convention(c) () -> Bool
+        typealias CreateFn = @convention(c) (UnsafeMutablePointer<Unmanaged<CFError>?>?) -> Unmanaged<CFData>?
+        if let s = dlsym(h, "AppleVirtualPlatformGuestHasHostKey") {
+            hkLog("GuestHasHostKey = \(unsafeBitCast(s, to: HasFn.self)())")
+        }
+        guard let cs = dlsym(h, "AppleVirtualPlatformHostKeyDataCreate") else {
+            hkLog("create symbol missing")
+            return
+        }
+        var err: Unmanaged<CFError>?
+        let data = unsafeBitCast(cs, to: CreateFn.self)(&err)
+        if let d = data?.takeRetainedValue() {
+            hkLog("created \(CFDataGetLength(d)) bytes")
+            let blob = d as NSData
+            for name in ["AppleVirtualPlatformHostKeyData", "AppleVirtualPlatformHostKey"] {
+                guard let cls = NSClassFromString(name) as? NSObject.Type else {
+                    hkLog("\(name): no class"); continue
+                }
+                let allocSel = NSSelectorFromString("alloc")
+                guard let allocated = cls.perform(allocSel)?.takeUnretainedValue() as? NSObject else {
+                    hkLog("\(name): alloc failed"); continue
+                }
+                if name == "AppleVirtualPlatformHostKeyData" {
+                    let rtldDefault = UnsafeMutableRawPointer(bitPattern: -2)
+                    guard let sym = dlsym(rtldDefault, "objc_msgSend") else {
+                        hkLog("objc_msgSend lookup failed"); continue
+                    }
+                    typealias MintFn = @convention(c) (
+                        AnyObject?, Selector, UInt, UInt32, UInt64, UnsafeMutableRawPointer?
+                    ) -> AnyObject?
+                    let mint = unsafeBitCast(sym, to: MintFn.self)
+                    hkLog("minting for chipID=0xFE01 ecid=0x\(String(ecid, radix: 16))")
+                    var mintErr: NSError?
+                    let made: AnyObject? = withUnsafeMutablePointer(to: &mintErr) { ep in
+                        mint(
+                            allocated,
+                            NSSelectorFromString("initWithMaxDataSize:chipID:ecid:error:"),
+                            4096, 0xFE01, ecid, UnsafeMutableRawPointer(ep)
+                        )
+                    }
+                    hkLog("HostKeyData mint -> \(made == nil ? "nil" : "ok") err=\(String(describing: mintErr))")
+                    if let m = made as? NSObject {
+                        let cur = m.perform(NSSelectorFromString("currentHostKey"))?.takeUnretainedValue()
+                        hkLog("currentHostKey -> \(cur == nil ? "nil" : "ok")")
+                        let rep = m.perform(NSSelectorFromString("dataRepresentation"))?.takeUnretainedValue()
+                        if let r = rep as? NSData {
+                            hkLog("dataRepresentation = \(r.length) bytes")
+                            try? (r as Data).write(to: URL(fileURLWithPath: "/tmp/vphone-hostkeydata.bin"))
+                            hkLog("wrote /tmp/vphone-hostkeydata.bin")
+                        }
+                        else { hkLog("dataRepresentation -> nil") }
+                    }
+                    continue
+                }
+                let initSel = NSSelectorFromString("initWithDataRepresentation:error:")
+                let responds = allocated.responds(to: initSel)
+                hkLog("\(name) responds initWithDataRepresentation:error: = \(responds)")
+                guard responds,
+                      let inst = allocated.perform(initSel, with: blob, with: nil)?.takeUnretainedValue()
+                        as? NSObject
+                else { hkLog("\(name): init failed"); continue }
+                hkLog("\(name) init ok")
+                var count: UInt32 = 0
+                if let list = class_copyMethodList(type(of: inst), &count) {
+                    var sels: [String] = []
+                    for i in 0 ..< Int(count) {
+                        sels.append(NSStringFromSelector(method_getName(list[i])))
+                    }
+                    free(list)
+                    hkLog("\(name) methods: \(sels.sorted().joined(separator: ", "))")
+                }
+            }
+        } else if let e = err?.takeRetainedValue() {
+            hkLog("create failed: \(e)")
+        } else {
+            hkLog("create returned nil with no error")
+        }
+    }
+
     func start(forceDFU: Bool) async throws {
         let opts = VZMacOSVirtualMachineStartOptions()
         Dynamic(opts)._setForceDFU(forceDFU)
@@ -639,6 +742,7 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         // Start draining before the framework touches the device, or the guest's
         // first DHCP request is sent into a socket nobody is reading.
         userspaceNetwork?.start()
+        Self.probeHostKeyProvisioning(ecid: UInt64(ecidHex ?? "0", radix: 16) ?? 0)
         nonisolated(unsafe) let vm = virtualMachine
         try await vm.start(options: opts)
         if forceDFU {
