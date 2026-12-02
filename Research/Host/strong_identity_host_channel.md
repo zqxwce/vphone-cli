@@ -417,3 +417,42 @@ Next: attach debugserver to `mobileactivationd`, break on
   files (NUL bytes); it produced false negatives for every field name. Use
   `strings -a | grep` instead. Several earlier "not present" conclusions in
   this session were wrong for this reason.
+
+### `scrtAttestation=1` is set because we are a VM (not a fallback bug)
+
+The contradiction above is resolved: the flag does not come from `issueDCRT` at
+all. `ipsw dyld str` attributes the string to **`DeviceIdentity`**, and
+`DeviceIdentityCopyAttestationDictionary` (`0x22c4f6ab8` in the 27.0.1 arm64e
+DSC) sets it from `is_virtual_machine()` alone:
+
+```asm
+0x22c4f6c80  BL   _is_virtual_machine
+0x22c4f6c84  CBZ  W0, loc_22C4F6CA4            ; non-VM: skip entirely
+0x22c4f6c88  ADRL X8, _kMAOptionsBAASCRTAttestation
+0x22c4f6c90  LDR  X3, [X8]                     ; key
+0x22c4f6c94  ADRP X2, #0x2680D2FF8             ; value (observed as 1 at runtime)
+0x22c4f6c9c  LDR  X0, [SP,#0x200+var_1C8]      ; options dict
+0x22c4f6ca0  BL   0x230001DA0                  ; setObject:forKey:
+```
+
+The same function gates the whole VM path on `libavp_guest_has_host_key()`
+right after its first `is_virtual_machine()` check, and the image also exports
+`_vm_copy_host_certificate`.
+
+**Consequence:** SIK (type 0) attestation *is* Apple's intended path for a VM,
+so forcing `scrtAttestation=0` to get UIK attestation would be fighting the
+design, not fixing it. The question is therefore not *which* key is attested
+but why the SIK attestation this VM produces does not verify — i.e. what roots
+a guest SIK on a VM, given that `VMHostIdentityCertificate` (genuine, host SEP)
+travels in the same `RKProperties`.
+
+That re-opens the SEP angle, but one layer above the boot ROM: SEPOS is Apple's
+in both the OpenSEP and AVPSEPBooter cases, so the ROM is not the
+differentiator for SIK derivation. Next question to settle is whether Apple's
+VM design has the host vouch for the guest's SIK (a legitimate interop path we
+have not implemented), or whether a guest SIK is only ever rooted in factory
+provisioning the virtual SEP does not have.
+
+GOT entries in a `ipsw dyld extract` image are unbound (`0xffff...ffff`), so the
+boolean constant cannot be resolved statically from the extracted copy; the
+value is known to be 1 from the captured payload.
