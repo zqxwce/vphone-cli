@@ -679,3 +679,33 @@ construction is sound; the attestation is produced by a virtual SEP whose
 identity Apple never provisioned. That is consistent with every earlier
 elimination and puts the remaining gap squarely in SEP provisioning rather than
 anywhere in the host channel, the shim, or the activation client path.
+
+### Apple's AVPSEPBooter panics on this machine, and would not help anyway
+
+`vm config --seprom apple` on `standard272` (8192 MB, i.e. above the ~7.5 GiB
+warm-boot threshold, so that quirk is not the cause). Apple's ROM gets much
+further than a simple refusal:
+
+```
+AppleSEPBooter::_bootAction: Platform doesn't support SEPROM iBIC retrieval
+AppleSEPBooter::_bootAction: SEP status: 1
+AppleSEPBooter::_bootAction: SEP accepted Tz0
+AppleSEPBooter::_bootAction: SEP status: 2
+AppleSEPBooter::bootSEP: SEP booting
+panic(cpu 0 ...): "SEP ROM boot panic.
+  0xFFEEEEBBDDAAEEDD FF00000000000000 6D00000000000000 0463000200000000 ..."
+  @SEPROMPanicBuffer.cpp:71
+```
+
+`FFEEEEBBDDAAEEDD` is the SEPROM panic-buffer magic; the words after it carry
+status `0x6D` and `0x02006304`. The SEP ROM itself panics once it starts the
+SEP firmware, which matches Apple's ROM enforcing Image4 trust where OpenSEP
+does not (`OPEN_SECURE_ROM_ENFORCE_IMAGE_TRUST` is unset in its build, so it
+logs the chain result and continues).
+
+**Even a successful boot would not have fixed the attestation.** Per
+`Research/Firmware/opensep_sep_rom.md`, the per-machine secret SEPOS uses lives
+in `SEPStorage`, "which neither ROM touches", and SEPOS itself is Apple's in
+both configurations. Swapping the boot ROM therefore cannot change the identity
+the SIK attestation is rooted in. Reverted to OpenSEP; `SEPStorage` was backed
+up before the switch and the machine boots normally again.
