@@ -347,3 +347,73 @@ is fully known; what is unsettled is how the shim should obtain the 324-byte
 host key blob, which today is minted on the host by `vphone-vm` and handed over
 by hand. Publishing it as the platform expert's `HostKey` property would match
 what the guest side expects to find.
+
+## vmbaa 400 — where `scrtAttestation` comes from (2026-12-02)
+
+Apple rejects our `humb.apple.com/humbug/vmbaa` POST with
+`123 (29:ECC signature verification failed: input data incorrect.)`.
+Reversing `usr/libexec/mobileactivationd` (iPhone17,3 27.0.1 24A446; symbols
+intact) pins down what is actually signed and which branch we are on.
+
+`create_baa_info` (`0x100316658`):
+
+- `RKPropertiesSignature = SecKeyCreateSignature(a1,
+  kSecKeyAlgorithmECDSASignatureMessageX962SHA256, <RKProperties bytes>)`
+  — ECDSA P-256 over the serialized `RKProperties`, signed with the reference
+  key passed in as `a1`. That matches the observed 70-72 byte DER.
+- `scrtAttestation` is **not** a hardware probe. It is read out of the options
+  dictionary and selects which system key is attested:
+  - `1` -> `security_copy_system_key(0)` only, then
+    `security_create_system_key_attestation(a1, 0, ...)` — type 0 = **SIK**
+    (hence the 97-byte P-384 `SIKPub`).
+  - `0` -> additionally `security_copy_system_key(2)`, attestation type 2 =
+    **UIK**.
+  - `ClientDirectAttestationCertificate` present -> attestation type 7.
+
+`issueDCRT_block_invoke` (`0x1002f4978`) computes it as:
+
+```c
+is_legacy = security_committed_uik_is_legacy(&err);
+v100 = platform_supports_activation() ^ 1 | is_legacy;   // -> scrtAttestation
+```
+
+Both terms were measured on the live guest and both are **false**:
+
+- `platform_supports_activation()` (`0x1002ec47c`) is literally
+  `!os_variant_is_darwinos("com.apple.mobileactivationd")`. A dlsym probe built
+  with `xcrun --sdk iphoneos clang -arch arm64e` and run on the guest returns
+  `os_variant_is_darwinos = 0` (host Mac also 0), so this term is 0. The
+  "research kernel marks us darwinOS" theory is **disproven**.
+- `security_committed_uik_is_legacy` (`0x100321948`) is only a
+  `fileExistsAtPath:` on
+  `<systemgroup.com.apple.mobileactivationd>/Library/uik/uik.pem`. Scanning the
+  real root (`/rootfs/private/var/containers/Shared/SystemGroup/*`, 31
+  containers; the jbroot view shows only 3) finds the two mobileactivationd
+  group containers hold `Library/Caches` and `Library/Preferences` only — no
+  `uik` directory, no `uik.pem`. So this term is 0 too.
+
+So `issueDCRT` would compute `scrtAttestation = 0`, yet the captured payload
+carries `scrtAttestation = 1`. **The request we are capturing therefore does not
+originate in `issueDCRT`**; it comes through
+`-[MobileActivationDaemon copyAttestationDictionaryWithCompletionBlock:options:completion:]`
+(`0x100330420`) or `issueClientCertificateWithReferenceKey`, both of which take
+the flag straight from the **XPC caller's options dictionary**. `akd` does not
+contain the string at all; the only DSC hit is
+`dyld_shared_cache_arm64e.38`, image not yet attributed.
+
+Next: attach debugserver to `mobileactivationd`, break on
+`copyAttestationDictionaryWithCompletionBlock:options:completion:` and on
+`create_baa_info`, and read the options dictionary to see which client sets
+`scrtAttestation=1` and with which reference key — rather than inferring it.
+
+### Dead ends closed today
+
+- **OpenSEP/OpenAVB research seed.** `Research/Firmware/opensep_sep_rom.md`
+  states the `0xdeadbeef` seed is not identity material and that the
+  per-machine secret lives in SEPOS `SEPStorage`, "which neither ROM touches".
+  Implementing the seed in either ROM would not affect this signature.
+- **darwinOS variant bit** — measured 0 on the guest, see above.
+- **Tooling note.** BSD `grep` silently returns nothing on these Mach-O/DSC
+  files (NUL bytes); it produced false negatives for every field name. Use
+  `strings -a | grep` instead. Several earlier "not present" conclusions in
+  this session were wrong for this reason.
