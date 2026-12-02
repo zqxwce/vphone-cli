@@ -780,3 +780,47 @@ Open questions before changing OpenSEP:
 `sptm-boot-secondary_cpu_throttle_tunable`. Note `kext_mix` **relinks** the
 kernelcache with `kmutil`, so no preset currently boots a stock-measured kernel.
 `minimal272` is on the `minimal` preset with no blocked patches.
+
+### The OpenSEP seed patch works, verified against Apple's TSS
+
+Built the patched ROM (`brew install llvm lld`, then
+`make LLVM_PREFIX=/opt/homebrew/opt/llvm/bin PLATFORM=vresearch1
+build/OpenSEP.bin`): 147624 bytes,
+`bdd12a20a0341c891fc4e071c56e530091a0af619921df470dd452e7f871c081`.
+
+**Non-breaking.** `minimal272` boots normally on it. `shared_image_policy.c`
+returns early when `properties[206] == 0`, which our SEP image has, so the
+seed comparison never runs. The seed reaches the outside world only through
+restore-time personalisation.
+
+**Verified end to end.** With the patched ROM, DFU + `restore --get-shsh`:
+
+```
+Getting SepNonce in dfu mode...
+35 21 42 03 e4 78 e6 53 52 bb 9f 32 89 11 11 f8 68 0a 67 af
+Received SHSH blobs
+```
+
+and the derivation is exactly what the patch computes:
+
+```
+SHA256(ECID_LE || chipID_LE)[0:20] = 35214203e478e65352bb9f32891111f8680a67af
+SepNonce reported by the SEP        = 35214203e478e65352bb9f32891111f8680a67af
+```
+
+The ticket Apple returned carries it:
+
+```
+snon (SecurityNonce): 35214203e478e65352bb9f32891111f8680a67af   (was efbeadde x5)
+ECID: 17379327865090475350   CHIP: 65025   CPRO: true   CSEC: true
+```
+
+So Apple's TSS accepts a machine-specific nonce, and the shared `0xdeadbeef`
+constant no longer appears in anything we send. Whether this changes the vmbaa
+result is a separate question - the machine must be restored against this
+personalisation before activation can be retried.
+
+Useful detail: `fw prepare` needs **both** `--iphone-source` and
+`--cloudos-source` when run non-interactively; cloudOS 24B115 is
+`~/.vphone/ipsws/b89f64746b914cd641d7d6906c21fbd3a1e932953d7e09ac-*.ipsw`.
+`--get-shsh` needs a prepared restore tree, which template-cloned machines lack.
