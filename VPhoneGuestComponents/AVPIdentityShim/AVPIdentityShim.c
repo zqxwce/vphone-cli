@@ -12,6 +12,9 @@
 
 #define SHARED_SI_PATH "/private/var/tmp/avp-strongidentity.bin"
 #define HOSTKEY_PATH "/AppleInternal/Library/Frameworks/AppleVirtualPlatform.framework/hostkey.bin"
+// Experiment toggle: write "0" or "1" here to force options["scrtAttestation"]
+// before mobileactivationd builds the BAA info. Absent file = leave untouched.
+#define SCRT_OVERRIDE_PATH "/private/var/tmp/avp-scrt-override"
 #define LOGF(fmt, ...) os_log(OS_LOG_DEFAULT, "[avpshim] " fmt, ##__VA_ARGS__)
 
 CFStringRef kAppleVirtualPlatformGuestStrongIdentityOptionSynchronous = CFSTR("Synchronous");
@@ -371,6 +374,46 @@ static void dump_req(NSURLRequest *req, const char *who) {
     }
 }
 
+// DeviceIdentity builds the attestation options in the calling process and
+// hands them to mobileactivationd over XPC, so this is the first point inside
+// the daemon where the real OIDSToInclude / nonce / scrtAttestation are visible.
+// create_baa_info decides SIK (type 0) vs UIK (type 2) from scrtAttestation, and
+// only binds an attestation nonce when the OIDs contain 8.2 or 8.11.1.
+static IMP gOrigAttest;
+static id hooked_copyAttest(id self, SEL _cmd, id blk, NSDictionary *options, id completion) {
+    if ([options isKindOfClass:NSDictionary.class]) {
+        LOGF("copyAttestationDictionary options (%ld keys):", (long)options.count);
+        for (id k in options) {
+            id v = options[k];
+            NSString *ks = [k description];
+            if ([v isKindOfClass:NSData.class])
+                LOGF("  OPT %s = <data %ld bytes>", ks.UTF8String, (long)[v length]);
+            else {
+                NSString *vs = [v description];
+                LOGF("  OPT %s = %s", ks.UTF8String,
+                     [vs substringToIndex:MIN(200u, (unsigned)vs.length)].UTF8String);
+            }
+        }
+    } else {
+        LOGF("copyAttestationDictionary options: (not a dictionary)");
+    }
+    NSDictionary *use = options;
+    FILE *f = fopen(SCRT_OVERRIDE_PATH, "r");
+    if (f) {
+        int want = -1;
+        if (fscanf(f, "%d", &want) != 1) want = -1;
+        fclose(f);
+        if (want == 0 || want == 1) {
+            NSMutableDictionary *m = [options isKindOfClass:NSDictionary.class]
+                                       ? [options mutableCopy] : [NSMutableDictionary dictionary];
+            m[@"scrtAttestation"] = @(want);
+            use = m;
+            LOGF("scrtAttestation forced to %d by %s", want, SCRT_OVERRIDE_PATH);
+        }
+    }
+    return ((id (*)(id, SEL, id, id, id))gOrigAttest)(self, _cmd, blk, use, completion);
+}
+
 static IMP gOrigData, gOrigUpload;
 static id hooked_dataTask(id self, SEL _cmd, NSURLRequest *req, id handler) {
     dump_req(req, "dataTask");
@@ -393,5 +436,16 @@ static void avpshim_install_hooks(void) {
     Method mu = class_getInstanceMethod(c, u);
     if (mu) { gOrigUpload = method_getImplementation(mu); method_setImplementation(mu, (IMP)hooked_uploadTask); }
     LOGF("network hooks installed (data=%p upload=%p)", gOrigData, gOrigUpload);
+
+    Class mad = NSClassFromString(@"MobileActivationDaemon");
+    SEL a = NSSelectorFromString(@"copyAttestationDictionaryWithCompletionBlock:options:completion:");
+    Method ma = mad ? class_getInstanceMethod(mad, a) : NULL;
+    if (ma) {
+        gOrigAttest = method_getImplementation(ma);
+        method_setImplementation(ma, (IMP)hooked_copyAttest);
+        LOGF("attestation hook installed (orig=%p)", gOrigAttest);
+    } else {
+        LOGF("attestation hook NOT installed (MobileActivationDaemon found=%d)", mad != nil);
+    }
 }
 #endif
