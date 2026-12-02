@@ -128,8 +128,26 @@ Boolean AppleVirtualPlatformGuestHasHostKey(void) {
     return has;
 }
 
+static CFDataRef gCachedIdentity = NULL;
+
 CFDataRef AppleVirtualPlatformGuestCopyStrongIdentityData(CFDictionaryRef options, CFErrorRef *error) {
-    (void)options;
+    // The host returns freshly built data on every refresh, and the bytes differ
+    // each time. Callers fetch this more than once while assembling one
+    // attestation, so handing back different bytes breaks the signature over it.
+    // Cache the first answer and reuse it unless the caller asks us not to.
+    int ignoreCache = 0;
+    if (options) {
+        CFTypeRef v = CFDictionaryGetValue(options, kAppleVirtualPlatformGuestStrongIdentityOptionIgnoreCache);
+        if (v == kCFBooleanTrue) ignoreCache = 1;
+    }
+    pthread_mutex_lock(&gLock);
+    if (gCachedIdentity && !ignoreCache) {
+        CFDataRef c = (CFDataRef)CFRetain(gCachedIdentity);
+        pthread_mutex_unlock(&gLock);
+        LOGF("strong identity %ld bytes (cached)", (long)CFDataGetLength(c));
+        return c;
+    }
+    pthread_mutex_unlock(&gLock);
     pthread_mutex_lock(&gLock);
     if (!avp_set_guest_identity()) {
         pthread_mutex_unlock(&gLock);
@@ -148,8 +166,49 @@ CFDataRef AppleVirtualPlatformGuestCopyStrongIdentityData(CFDictionaryRef option
     }
     CFDataRef out = CFDataCreate(kCFAllocatorDefault, r + 32 + rm, rb);
     free(r);
-    LOGF("strong identity %u bytes", rb);
+    pthread_mutex_lock(&gLock);
+    if (gCachedIdentity) CFRelease(gCachedIdentity);
+    gCachedIdentity = (CFDataRef)CFRetain(out);
+    pthread_mutex_unlock(&gLock);
+    LOGF("strong identity %u bytes (fresh, cached)", rb);
     return out;
+}
+
+
+// Log the shape of a plist payload so the request flow is visible in the log.
+static void log_plist(const char *tag, CFDataRef d) {
+    if (!d) { LOGF("%s: (nil)", tag); return; }
+    CFPropertyListRef pl = CFPropertyListCreateWithData(kCFAllocatorDefault, d, 0, NULL, NULL);
+    if (!pl) { LOGF("%s: %ld bytes, not a plist", tag, (long)CFDataGetLength(d)); return; }
+    if (CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+        CFDictionaryRef dict = (CFDictionaryRef)pl;
+        CFIndex n = CFDictionaryGetCount(dict);
+        const void **keys = malloc(sizeof(void *) * n);
+        const void **vals = malloc(sizeof(void *) * n);
+        CFDictionaryGetKeysAndValues(dict, keys, vals);
+        for (CFIndex i = 0; i < n; i++) {
+            char kb[128] = {0};
+            if (CFGetTypeID(keys[i]) == CFStringGetTypeID())
+                CFStringGetCString((CFStringRef)keys[i], kb, sizeof kb, kCFStringEncodingUTF8);
+            CFTypeID t = CFGetTypeID(vals[i]);
+            if (t == CFStringGetTypeID()) {
+                char vb[256] = {0};
+                CFStringGetCString((CFStringRef)vals[i], vb, sizeof vb, kCFStringEncodingUTF8);
+                LOGF("%s: %s = \"%s\"", tag, kb, vb);
+            } else if (t == CFDataGetTypeID()) {
+                LOGF("%s: %s = <data %ld bytes>", tag, kb, (long)CFDataGetLength((CFDataRef)vals[i]));
+            } else if (t == CFDictionaryGetTypeID()) {
+                CFIndex m = CFDictionaryGetCount((CFDictionaryRef)vals[i]);
+                LOGF("%s: %s = <dict %ld keys>", tag, kb, (long)m);
+            } else {
+                LOGF("%s: %s = <other type>", tag, kb);
+            }
+        }
+        free(keys); free(vals);
+    } else {
+        LOGF("%s: plist of non-dict type", tag);
+    }
+    CFRelease(pl);
 }
 
 CFDataRef AppleVirtualPlatformSendSubsystemMessageToHost(uint32_t subsystem, CFDataRef data, CFErrorRef *error) {
@@ -159,6 +218,7 @@ CFDataRef AppleVirtualPlatformSendSubsystemMessageToHost(uint32_t subsystem, CFD
         if (error) *error = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainPOSIX, 22, NULL);
         return NULL;
     }
+    log_plist("REQ", data);
     uint32_t xmlLen = data ? (uint32_t)CFDataGetLength(data) : 0;
     uint8_t msg[20]; memset(msg, 0, sizeof msg);
     p32(msg + 0, subsystem); p64(msg + 4, 0); p64(msg + 12, xmlLen);
@@ -174,10 +234,16 @@ CFDataRef AppleVirtualPlatformSendSubsystemMessageToHost(uint32_t subsystem, CFD
     CFDataRef out = rb ? CFDataCreate(kCFAllocatorDefault, r + 32 + rm, rb) : NULL;
     free(r);
     LOGF("subsystem %u reply %u bytes", subsystem, rb);
+    log_plist("REPLY", out);
     return out;
 }
 
-void AppleVirtualPlatformGuestDeleteStrongIdentityDataCache(void) { }
+void AppleVirtualPlatformGuestDeleteStrongIdentityDataCache(void) {
+    pthread_mutex_lock(&gLock);
+    if (gCachedIdentity) { CFRelease(gCachedIdentity); gCachedIdentity = NULL; }
+    pthread_mutex_unlock(&gLock);
+    LOGF("strong identity cache cleared");
+}
 CFDataRef AppleVirtualPlatformHostKeyDataCreate(CFErrorRef *error) { (void)error; return NULL; }
 Boolean AppleVirtualPlatformHostKeyDataIsValid(CFDataRef d) { return d && CFDataGetLength(d) > 0; }
 CFStringRef AppleVirtualPlatformHostKeyDataCopyUDID(CFDataRef d) { (void)d; return NULL; }

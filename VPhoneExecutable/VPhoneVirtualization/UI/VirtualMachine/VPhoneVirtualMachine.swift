@@ -706,6 +706,13 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
             hkLog("create symbol missing")
             return
         }
+        // Minting rotates the host key, which invalidates a hostkey.bin already
+        // shipped in the guest. Reuse a persisted blob when one exists.
+        let persisted = URL(fileURLWithPath: "/tmp/vphone-hostkey-own.bin")
+        if let existing = try? Data(contentsOf: persisted), !existing.isEmpty {
+            hkLog("reusing persisted host key (\(existing.count) bytes), not minting")
+            return
+        }
         var err: Unmanaged<CFError>?
         let data = unsafeBitCast(cs, to: CreateFn.self)(&err)
         if let d = data?.takeRetainedValue() {
