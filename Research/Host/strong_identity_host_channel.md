@@ -603,3 +603,26 @@ ChipID=65025, CACert=0, CertType=0, VMHostIdentityCertificate=2280,
 UniqueChipID=-4457789549331050116, FWImage4Manifest/Image4Manifest=5668 each,
 BoardId=144, AppID=com.apple.akd, SerialNumber=FK3XR2L9HG, Validity=525600,
 OsBuildVersion=24B119, RKCertificationPub=65 B.
+
+### The shim's strong-identity cache is NOT the problem
+
+Two consecutive `AppleVirtualPlatformGuestCopyStrongIdentityData` calls with
+`IgnoreCache` (probe `scratchpad/avp_probes/si.m`, run as an entitled binary on
+the guest) return 2784 and 2783 bytes. The blob is a plist of
+`{LeafCertificate, IntermediateCertificate, ProductVersion=26.6.1, HostKey,
+BuildVersion=25G76}`. Comparing the two refreshes:
+
+- `HostKey` is **byte-identical** between refreshes and identical to the
+  installed `hostkey.bin` (`2f29454c5ca6…`).
+- The leaf certificate's **public key is identical** (`da6da75bd19cc976…`).
+- Only the certificate **serial** changes (`01A2381D8500` vs `01A2381D8D4C`);
+  the size difference is ECDSA DER length variation in the issuer signature.
+- Subject is `CN=4a09200aaf054ef7…, OU=BAA Certification, O=Apple Inc.` - the
+  host is handing out genuine Apple-issued BAA leaf certificates, re-issued per
+  refresh.
+
+Since the public key is stable, a signature made with the current host key
+verifies against a cached certificate, so serving `CopyStrongIdentityData` from
+the shim's shared cache cannot produce the `input data incorrect` failure.
+**Hypothesis eliminated** - alongside the stale `hostkey.bin`, the darwinOS
+variant bit, legacy UIK, and the OpenSEP research seed.
