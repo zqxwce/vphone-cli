@@ -24,6 +24,11 @@ public enum FirmwareGuestIdentityPatchSet {
     /// Preboot device tree, run by `cfw install`.
     public static let prebootDeviceTreeIdentity = "preboot-exp-devicetree_identity"
 
+    /// The shared-cache branch that sets scrtAttestation on a VM, run by `cfw install`.
+    public static let attestationUIK = "dyld-exp-attestation_uik"
+
+
+
     /// The shared-cache select between `DeviceIdentity`'s virtual and physical
     /// client allowlists, run by `cfw install`.
     public static let deviceIdentityClientAllowlist = "dyld-exp-deviceidentity_client_allowlist"
@@ -74,6 +79,18 @@ public enum FirmwareGuestIdentityPatchSet {
                 """,
                 target: .dyldSharedCache,
             ),
+            VPhonePatchDeclaration(
+                identifier: attestationUIK,
+                title: "Attest the UIK instead of the SIK",
+                summary: """
+                Skips the scrtAttestation option DeviceIdentity sets purely because the device \
+                is a VM, so create_baa_info attests the UIK (system key type 2) rather than the \
+                SIK (type 0). A research lever for the vmbaa rejection, which is the one element \
+                of that request that has never verified. Off by default.
+                """,
+                target: .dyldSharedCache,
+            ),
+
             VPhonePatchDeclaration(
                 identifier: "dyld-cfw-camera",
                 title: "Camera shared cache symbols",

@@ -2097,6 +2097,7 @@ struct VPhoneCustomFirmwareInstaller {
             (FirmwarePatchSetCatalog.misTrustAuthPatch, "patch-mis-trust-auth", [dsc]),
             ("dyld-exp-hv_vmm", "patch-hv-vmm-dsc", [dsc]),
             (FirmwareGuestIdentityPatchSet.deviceIdentityClientAllowlist, "patch-deviceidentity-client", [dsc]),
+            (FirmwareGuestIdentityPatchSet.attestationUIK, "patch-attestation-uik", [dsc]),
             ("dyld-cfw-camera", "patch-camera-dsc", [dsc, DyldSharedCacheChunkSet.mainCacheURL(in: URL(fileURLWithPath: dsc)).path]),
         ]
         // TextRecognition's E5 sources from the host, then the cache patch that

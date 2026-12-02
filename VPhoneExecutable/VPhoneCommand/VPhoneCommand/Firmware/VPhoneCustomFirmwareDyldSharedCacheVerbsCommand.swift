@@ -105,6 +105,7 @@ enum VPhoneCustomFirmwareDyldSharedCacheVerbs {
             VPhoneCustomFirmwarePrepareIOS16FramebufferCommand.self,
             VPhoneCustomFirmwarePatchIOMFBForceKernCommand.self,
             VPhoneCustomFirmwarePatchDeviceIdentityClientCommand.self,
+            VPhoneCustomFirmwarePatchAttestationKeyCommand.self,
             VPhoneCustomFirmwarePatchQuartzCoreUnrotatedFramebufferCommand.self,
             VPhoneCustomFirmwarePatchDyldSharedCacheMaxSlideCommand.self,
             VPhoneCustomFirmwarePatchLSDEmbeddedRegCommand.self,
@@ -903,6 +904,54 @@ struct VPhoneCustomFirmwarePatchDeviceIdentityClientCommand: ParsableCommand {
     func run() throws {
         var captured = DyldSharedCacheUndoLog()
         try DyldSharedCacheDeviceIdentityClientPatcher.patch(
+            chunksDirectory: chunksDirectory,
+            dryRun: dryRun,
+            captureUndo: undo.captures,
+            onUndo: { captured.merge($0) },
+            log: VPhoneCustomFirmwareDyldSharedCacheVerbs.stdout,
+        )
+        try undo.persist(captured, dryRun: dryRun)
+    }
+}
+
+// MARK: - patch-attestation-uik
+
+struct VPhoneCustomFirmwarePatchAttestationKeyCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "patch-attestation-uik",
+        abstract: "Attest the UIK instead of the SIK on a VM",
+        discussion: """
+        `DeviceIdentityCopyAttestationDictionary` sets the `scrtAttestation`
+        option purely because the device is a VM, and `create_baa_info` reads
+        it to choose which system key is attested: set means the SIK (system
+        key type 0), clear means the UIK (type 2).
+
+        So a VM always attests the SIK, and the SIK attestation is the one
+        element of the `vmbaa` request that has never verified — everything
+        else in it checks out offline. This makes the option-setting branch
+        unconditional, so the option is absent and the UIK is attested instead.
+
+        A research lever, not a fix: it asks for the other key Apple's own code
+        already knows how to request, so the answer says whether the rejection
+        is specific to the SIK. Self-gating and idempotent; the page is
+        re-attested afterwards.
+        """,
+    )
+
+    @Argument(
+        help: "The guest's /System/Library/Caches/com.apple.dyld directory",
+        transform: URL.init(fileURLWithPath:),
+    )
+    var chunksDirectory: URL
+
+    @Flag(name: .customLong("dry-run"), help: "Report the site and write nothing")
+    var dryRun = false
+
+    @OptionGroup var undo: DyldSharedCacheUndoOptions
+
+    func run() throws {
+        var captured = DyldSharedCacheUndoLog()
+        try DyldSharedCacheAttestationKeyPatcher.patch(
             chunksDirectory: chunksDirectory,
             dryRun: dryRun,
             captureUndo: undo.captures,

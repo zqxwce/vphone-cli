@@ -100,6 +100,7 @@
 			<string>kernel-exp-hv_vmm</string>
 			<string>dyld-exp-hv_vmm</string>
 			<string>dyld-exp-deviceidentity_client_allowlist</string>
+			<string>dyld-exp-attestation_uik</string>
 			<string>system-watchdogd-exp-hv_vmm_cache</string>
 			<string>devicetree-exp-target_sub_type</string>
 			<string>devicetree-exp-compatible_secondary</string>

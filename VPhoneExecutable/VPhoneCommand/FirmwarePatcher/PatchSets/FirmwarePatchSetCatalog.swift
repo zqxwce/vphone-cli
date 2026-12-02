@@ -205,6 +205,8 @@ public enum FirmwarePatchSetCatalog {
         // Widens which processes may ask DeviceIdentity for a device identity on a
         // VM, so it is opt-in like the rest of the identity rewrites.
         FirmwareGuestIdentityPatchSet.deviceIdentityClientAllowlist,
+        // Research lever for the vmbaa rejection; changes which key is attested.
+        FirmwareGuestIdentityPatchSet.attestationUIK,
     ]
 
     /// The `hv_vmm_present` concealment, which is one patch in everything but name
