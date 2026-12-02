@@ -494,3 +494,57 @@ What does work and is worth keeping: the full host identity channel
 (`setGuestIdentity`, strong identity, host certificate), `VMHostBAASigning`
 `Error=0`, and genuine Image4 manifests. The remaining gap is hardware-rooted
 and not reachable from software.
+
+## Real activation never builds a BAA request (2026-12-02)
+
+Driving the guest through Setup with `input.tap` (the "Unable to Activate"
+screen's **Try Again**) while capturing `logs.syslog` shows activation failing
+long before any `vmbaa` POST:
+
+```
+BEGIN [23]: ActivationFindMyIdentity
+FRAMEWORK API: identityForPasscodeActivationUnlockWithContext:completion:
+FindMyDeviceIdentityXPCService is not allowed to use this API.
+Error ... Code=-25 "Client is not supported."
+END [23]
+BEGIN [24]: ActivationCreateSessionRequest
+Error creating baa request : ... Code=-25 "Client is not supported."
+```
+
+`isSupportedDeviceIdentityClient` (`0x100339240`) keeps **two** allowlists and
+picks between them with `is_virtual_machine()`:
+
+| list | count | contents |
+|---|---|---|
+| `virtualDeviceSupportedList` | 20 | akd, apsd, fairplaydeviceidentityd, activateMacOS, activate, mobileactivation_unittest_runner, com.apple.Virtualization.AppleVirtualPlatformIdentity, identityservicesd, triald, triald_system, homeenergyd, Home, HomeUtilityServiceDemo, homeenergyutil, Home Services Demo, EnergyKitService, HomeEnergyWidgetsExtension, NanoHome, NanoHomeWidgetsExtension, Polaris |
+| `physicalDeviceSupportedList` | 147 | includes `findmydeviced` **and `FindMyDeviceIdentityXPCService`** |
+| `isSupportedActivationLockClient_supportedList` | 3 | findmydeviced, mobileactivation_unittest_runner, activateMacOS |
+
+`FindMyDeviceIdentityXPCService` is in the physical list only, so on a VM the
+FindMy identity step is refused and the BAA request is never created. The
+earlier `vmbaa` 400 came from `akd` during sign-in while the guest was
+hacktivated - it is a *later* stage than the one blocking us now.
+
+### Patch site
+
+```asm
+0x100339290  BL    _is_virtual_machine
+0x100339294  ADRL  X8, virtualDeviceSupportedList
+0x10033929c  ADRL  X9, physicalDeviceSupportedList
+0x1003392a4  CMP   W0, #0
+0x1003392a8  CSEL  X8, X8, X9, NE
+```
+
+Forcing the physical list (`MOV X8, X9`) at that one `CSEL` is surgical: it
+changes only which allowlist this gate consults and leaves every other
+`is_virtual_machine()` use alone, including the one `vm_copy_host_certificate`
+depends on. Addresses above are the iPhone17,3 27.0.1 (24A446) binary; the live
+guest runs 27.2 (24B119) from an iPhone19,x IPSW, so the site must be located by
+pattern (`BL is_virtual_machine` / two `ADRL` / `CMP W0,#0` / `CSEL`), not by
+offset.
+
+Note the guest is reachable through `vphone-launchpad-cli guest rpc <vm>
+<method> '<json>'`; `input.tap`, `screen.screenshot`, `ui.describe` and
+`logs.syslog` (a *live* capture - run it in the background and trigger the
+action while it records) make the Setup flow fully drivable without touching
+the VM window.
