@@ -548,3 +548,58 @@ Note the guest is reachable through `vphone-launchpad-cli guest rpc <vm>
 `logs.syslog` (a *live* capture - run it in the background and trigger the
 action while it records) make the Setup flow fully drivable without touching
 the VM window.
+
+### The allowlist patch works - activation now reaches vmbaa
+
+With `CSEL X8, X8, X9, NE` replaced by `MOV X8, X9` at the gate (guest 27.2
+binary: gate at `0x100339a04`, CSEL at `0x100339a6c`, file offset `0x339a6c`,
+`9a891108` -> `aa0903e8`), re-signed ad hoc with its original 2943-byte
+entitlement blob:
+
+- `Client is not supported` no longer appears anywhere in the log (was fatal).
+- Setup advances `BuddyUpdateFinishedController => BuddyActivationFlow` ->
+  `ActivationController`.
+- `VMHostBAASigning Error=0`, `SecKeyCreateAttestation` runs, and the POST goes
+  out: `https://humb.apple.com/humbug/vmbaa bodyLen=30034`.
+- Apple still answers **`response_status=400`**, so
+  `AuthKit BAA signer did not add x-apple-baa-sig header` and activation fails
+  with `Code=-6`.
+
+Locate the site by pattern, never by offset: two other
+`BL is_virtual_machine` + `CSEL X8, X8, X9, NE` sequences exist in the same
+binary (`issueClientCertificateWithReferenceKey_block_invoke_3` at `0x1002fa9e8`
+and `baa_request_create_with_body` at `0x100320e30`) and both select
+`VMBAA_URL` vs `BAA_URL`. Patching either would send the request to the wrong
+endpoint.
+
+### What the host actually signs (from the shim hook)
+
+The shim's logging shows the host doing the vouching, in two subsystem-6 round
+trips:
+
+1. `Value = <32-byte digest>` + `Options.BIKData = <2782-byte strong identity>`
+   -> reply `{RKSignature = <71 bytes>, RKCertification = <2280 bytes>}`
+2. `Value = <2782-byte strong identity>` -> reply `{RKCertification = <2280 bytes>}`
+
+and the POST then carries `RKPropertiesSignature = <71 bytes>` (the host's
+`RKSignature`) and `VMHostIdentityCertificate = <2280 bytes>` (the host's
+`RKCertification`), alongside a separate `RKCertification = <1512 bytes>`.
+
+So `RKPropertiesSignature` is produced by the **host**, over a 32-byte digest
+the guest computes, and Apple verifies it against the host certificate in the
+same blob. That makes the digest/certificate pairing the thing to scrutinise:
+the shim served both `CopyStrongIdentityData` calls from its **shared cache**
+(`strong identity 2782 bytes (shared cache)`), and the shim's own comment notes
+the host rebuilds that blob with different bytes on every refresh. If the
+cached blob's certificate is not the one matching the key the host signs the
+digest with, the server sees a signature that does not verify over the data
+sent - which is exactly `ECC signature verification failed: input data
+incorrect`. Next test: fetch two consecutive refreshes with `IgnoreCache` and
+diff them to see whether the embedded certificate changes or only signature
+bytes.
+
+Full RKProperties as sent: SecurityDomain=1, scrtAttestation=1, SIKPub=97 B,
+ChipID=65025, CACert=0, CertType=0, VMHostIdentityCertificate=2280,
+UniqueChipID=-4457789549331050116, FWImage4Manifest/Image4Manifest=5668 each,
+BoardId=144, AppID=com.apple.akd, SerialNumber=FK3XR2L9HG, Validity=525600,
+OsBuildVersion=24B119, RKCertificationPub=65 B.
