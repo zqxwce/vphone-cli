@@ -1129,3 +1129,97 @@ the allowlist.
 - The 419-byte response body. It is inside TLS in `Setup`, which the
   `AVPIdentityShim` is not loaded into, so it has not been read. `network.capture`
   gives a pcap only and cannot decrypt it.
+
+### Reading the activation request and response: Setup's URL overrides
+
+`Setup` honours three `com.apple.purplebuddy` preferences (user `mobile`),
+settable live with the `settings.set` RPC and visible in its log as
+`Buddy Activate: Got activation URL override: …`:
+
+| key | type | effect |
+|---|---|---|
+| `ActivationURL` | string | overrides the `deviceActivation` endpoint |
+| `ActivationSessionURL` | string | overrides the `drmHandshake` endpoint |
+| `ActivationAllowAnyHTTPSCertificate` | bool | logged as `Allow any HTTPS certificate = 1` |
+
+**`ActivationAllowAnyHTTPSCertificate` does not work for this.** It is read and
+logged, but the session request to an overridden HTTPS host still fails
+`NSURLErrorDomain -1202` (`_kCFNetworkCFStreamSSLErrorOriginalValue=-9807`).
+It is registered per-host (`setAllowsAnyHTTPSCertificate:forHost:`) and
+pointing `ActivationURL` at the same host does not extend it to the session
+request either.
+
+**Cleartext `http://` works.** Setting both overrides to `http://192.168.64.1:8080/…`
+sends the request in the clear to a proxy on the host bridge, which forwards it
+to `albert.apple.com:443` with the `Host:` header rewritten. ATS does not block
+it. This gives the complete request and response with no TLS interception and
+no cert work, and is the way to inspect this flow.
+
+### What the guest actually sends
+
+```
+POST /deviceservices/drmHandshake            35245 bytes
+content-type: application/xml
+user-agent: iOS Device Activator (MobileActivation-1145.40.5.0.4)
+x-jmet-serial: vphone-1337
+```
+
+Body is a plist of `CollectionBlob`, `HandshakeRequestMessage`, `UniqueDeviceID`.
+`CollectionBlob` is itself a plist:
+
+```
+IngestBody        (18122 bytes of JSON)
+X-Apple-Sig-Key   BOl4+vKOByCkW4FU1iW6RW0HgPk1IMX5FcvFEvbJrJmnLp+NF9fCtz6mVSHfV+d/…
+X-Apple-Signature MEUCIQC7R9/wVmOvPFA2R2G8MxUyAZsGKc5enmwVg/OcYTZflwIg…
+```
+
+and `IngestBody` decodes to:
+
+| field | value |
+|---|---|
+| `serial-number` | `vphone-1337` |
+| `productType` | `iPhone17,3` |
+| `os-version` | `27.2` |
+| `os-build` | `24B119` |
+| `udid` | `4495253daf5221b2acaa01caa8fbd1dc571fb4fa` |
+| `scrt-part1` | 5331 bytes |
+| `scrt-part2` | 1511 bytes |
+| `pcrt` | 6389 bytes |
+
+`scrt-part1`/`scrt-part2` are **not** X.509. Both are `SEQUENCE { INTEGER 2,
+SEQUENCE { OCTET STRING(32), OCTET STRING(65), OCTET STRING(16),
+OCTET STRING(16), OCTET STRING(…) } }` — a sealed SEP container (a 32-byte
+value, an uncompressed P-256 point, two 16-byte IVs and ciphertext), opaque
+without the SEP key. They cannot be validated or inspected on the host, so
+whether Apple accepts them cannot be settled locally.
+
+### Apple's 500 carries no detail
+
+```
+HTTP/1.1 500   content-type: text/html   85 bytes
+<!DOCTYPE html><html><body><h1>500 Server Error</h1></body></html>
+```
+
+A bare server-error page, not an activation error plist. For comparison, a
+4-byte junk POST to the same endpoint returns **400** with an empty body and
+`content-type: application/json`. So the request is well-formed enough to get
+past parsing, and Apple's handler then fails on it. The 500 is reproducible by
+replaying the captured body from the host with `curl`, which makes this a fast
+loop that needs no VM reboot.
+
+### Three candidate causes, none yet distinguished
+
+1. `serial-number` is `vphone-1337`. This is a deliberate project-wide
+   device-tree constant (`DeviceTreePropertyPatches.basePropertyPatches`,
+   `devicetree-cfw-serial_number`, length 12), so **every** vphone guest sends
+   it. It is not a serial Apple can resolve.
+2. `productType` is `iPhone17,3` while `os-build` is `24B119`, which this guest
+   took from an iPhone19,x IPSW. The pair does not exist as a shipped
+   combination.
+3. The `scrt`/`pcrt` SEP blobs come from OpenSEP, which Apple never provisioned.
+
+Separating these means changing one field and resending, which is exactly the
+experiment that should **not** be run casually: it means presenting a
+fabricated device serial to Apple's activation service. The honest local
+findings stop here. The legitimate version of (2) is to restore the guest from
+a matching iPhone17,3 27.2 IPSW and let the guest build its own request.
