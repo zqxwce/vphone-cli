@@ -709,3 +709,74 @@ in `SEPStorage`, "which neither ROM touches", and SEPOS itself is Apple's in
 both configurations. Swapping the boot ROM therefore cannot change the identity
 the SIK attestation is rooted in. Reverted to OpenSEP; `SEPStorage` was backed
 up before the switch and the machine boots normally again.
+
+## CORRECTION: OpenSEP's 0xdeadbeef seed reaches Apple (2026-12-02)
+
+Earlier in this session the OpenSEP research seed was dismissed as a dead end,
+on the strength of `Research/Firmware/opensep_sep_rom.md` saying the seed is not
+identity material and that the per-machine secret lives in `SEPStorage`, "which
+neither ROM touches". **That dismissal was wrong.** The seed does not stay
+inside the SEP.
+
+Parsing the `Image4Manifest` actually sent in the rejected vmbaa body
+(`ipsw img4 im4m info`):
+
+```
+Security Properties:
+  CPRO (CertificateProductionStatus): true
+  CSEC (CertificateSecurityMode):     true
+  srvn (SecurityRevisionNumber): 127f1bf8d663d0d7900083eb935269989590a97a
+  snon (SecurityNonce):          efbeaddeefbeaddeefbeaddeefbeaddeefbeadde
+  BNCH (BootNonceHash): 321540f7ad129c00228bcd541a85fbe1c261467ee351b67d07a2c30f83df054e
+```
+
+`snon` is `efbeadde` five times - little-endian `0xDEADBEEF` x5, i.e. exactly
+OpenSEP's `sep_fill_research_seed_pattern` (`src/protocol/protocol.c`, answering
+seed opcodes `0x03`/`0x04`, `0x21`/`0x22`). A genuine SEP produces a random
+per-boot security nonce here. Ours is a fixed constant, identical on every
+vphone machine.
+
+The same manifest also shows what the machine claims to be:
+
+```
+prtp (ApProductType): ComputeModule14,2
+tagt (ApTarget):      VRESEARCH101AP
+tatp (ApTargetType):  vresearch101
+ostp:                 Darwin Cloud
+love (ApOSLongVersion): 24.2.115.0.0,0     apmv: 27.2
+CHIP: 65025   BORD: 144   SDOM: 1   CEPO: 1
+```
+
+so the device presents as a Darwin Cloud compute module while `RKProperties`
+carries an iPhone-style `SerialNumber`.
+
+### Why this matters
+
+This is a concrete, fixable defect on our side rather than a provisioning wall,
+and it is the first candidate found that is both (a) visibly non-genuine in the
+data Apple receives and (b) implementable in OpenSEP without any Apple key
+material: generate a real random per-machine security nonce and persist it,
+instead of returning a constant. That is implementing functionality the ROM is
+meant to provide, not forging an attestation.
+
+Open questions before changing OpenSEP:
+- The manifest carrying `snon=deadbeef...` was signed by Apple at restore (TSS
+  accepted it), so the signature is valid over the constant. Establish whether
+  the BAA path compares the SEP's live nonce against `snon`, or whether the
+  attestation's key derivation consumes the seed.
+- Whether `manifest-boot-digest_rehash` (in every preset, including `minimal`)
+  leaves the IM4M signature valid over the digests actually shipped.
+- Whether `ApProductType: ComputeModule14,2` / `ostp: Darwin Cloud` is itself
+  disqualifying for an Apple Account activation.
+
+### Preset composition (for picking a cleaner test machine)
+
+`standard` applies 202 patches, including ~30 `kernel-boot-*`, seven `txm-*`
+(`trustcache_bypass`, `selector24_bypass`, `developer_mode_bypass`, `sel42_29`,
+`get_task_allow`, `executable_remap`, `debugger_entitlement`) and
+`sep-boot-vresearch101_sepd_dispatch`. `minimal` applies 28 and still includes
+`kernel-boot-vresearch101_kext_mix`, `manifest-boot-digest_rehash`,
+`sep-boot-vresearch101_sepd_dispatch` and
+`sptm-boot-secondary_cpu_throttle_tunable`. Note `kext_mix` **relinks** the
+kernelcache with `kmutil`, so no preset currently boots a stock-measured kernel.
+`minimal272` is on the `minimal` preset with no blocked patches.
