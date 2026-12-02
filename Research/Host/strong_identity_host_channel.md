@@ -456,3 +456,41 @@ provisioning the virtual SEP does not have.
 GOT entries in a `ipsw dyld extract` image are unbound (`0xffff...ffff`), so the
 boolean constant cannot be resolved statically from the extracted copy; the
 value is known to be 1 from the captured payload.
+
+### The SIK attestation is produced locally by the guest SEP — no host path
+
+Settling whether a guest SIK can be host-vouched on a VM. In
+`mobileactivationd`:
+
+- `security_copy_system_key` (`0x100321a9c`) ends in
+  `SecKeyCopySystemKey(a1, &err)`.
+- `security_create_system_key_attestation` (`0x1003220bc`) does
+  `SecKeySetParameter(key, kSecKeyParameterSETokenAttestationNonce, nonce)`
+  then `SecKeyCreateAttestation(attestationKey, key, &err)`.
+
+Counted occurrences of `libavp`, `is_virtual_machine` and `vm_copy_host` in
+both functions: **zero**. The only VM-aware call in this area is
+`vm_copy_host_certificate` (`DeviceIdentity` `0x22c4f3804`, called from
+`create_baa_info`), which fetches `VMHostIdentityCertificate` over
+`libavp_copy_strong_identity_data` + `libavp_send_host_message` — the part we
+already serve successfully from the shim.
+
+So on a VM the host supplies only the *host* certificate. The **SIK and its
+attestation are generated entirely inside the guest by its SEP** through
+SecKey/CryptoTokenKit (`SEToken` = Secure Element token). There is no interface
+by which the host vouches for the guest's SIK.
+
+**Conclusion.** Apple's `vmbaa` endpoint verifies a SIK attestation that must
+chain to SEP attestation key material provisioned at manufacture. A virtual SEP
+(OpenSEP ROM + Apple SEPOS, no factory provisioning) has none, which is
+consistent with the server's `ECC signature verification failed: input data
+incorrect`. No guest-side patch changes this: patching `scrtAttestation`, the
+SEP boot ROM, or the shim changes *what we send*, not whether Apple's
+verification succeeds. Making it succeed would require presenting attestation
+material Apple provisioned — i.e. forging a hardware attestation — which is out
+of scope for this project.
+
+What does work and is worth keeping: the full host identity channel
+(`setGuestIdentity`, strong identity, host certificate), `VMHostBAASigning`
+`Error=0`, and genuine Image4 manifests. The remaining gap is hardware-rooted
+and not reachable from software.
