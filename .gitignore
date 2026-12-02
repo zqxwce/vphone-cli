@@ -356,3 +356,6 @@ setup_logs/
 VPhoneLaunchpad/Configuration/Developer.xcconfig
 VPhoneLaunchpad/Configuration/DevelopmentDeveloper.xcconfig
 .claude/worktrees
+
+# No Python in this repo (AGENTS.md standing check: git ls-files "*.py" is empty)
+*.py
