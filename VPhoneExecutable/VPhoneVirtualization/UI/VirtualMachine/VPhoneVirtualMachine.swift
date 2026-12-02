@@ -181,6 +181,9 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         try VPhoneHostFilePermissions.makeAccessible(at: options.nvramURL)
         platform.auxiliaryStorage = auxStorage
         platform.hardwareModel = hwModel
+        // Probe: host identity virtio device (0x1a0c106b) for guest Apple Account sign-in.
+        Dynamic(platform)._setStrongIdentityEnabled(true)
+        Dynamic(platform)._setFairPlayEnabled(true)
 
         // No boot-args are set here. The guest's come from the iBEC/LLB patch
         // (IBootPatcher.bootArgs and extraBootArgs), applied by `cfw install`:

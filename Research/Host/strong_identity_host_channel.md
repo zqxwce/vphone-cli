@@ -1,0 +1,189 @@
+# Strong identity: the guest↔host identity channel
+
+How an iOS guest reaches the host's `DeviceIdentity` framework through
+Virtualization's strong-identity device, what the wire protocol is, and what
+still blocks Apple Account sign-in.
+
+Measured 2026-12-02 on `standard272` (iPhone17,3 guest, iOS 27.2 24B119,
+cloudOS 27.2, rootful JB) against host macOS 26.6.
+
+## Result
+
+**An iOS guest can talk to the host identity service, and the host answers.
+Nothing platform-gates it to macOS guests.** The host processed a
+`CopyVMHostCertificateRequest` from an unprivileged guest binary and replied
+with a plist. Host log:
+
+```
+(DeviceIdentity) Host connection (vphone-probe): CopyVMHostCertificateRequest
+(DeviceIdentity) Error occurred processing request: com.apple.MobileActivation.ErrorDomain Code=-2
+```
+
+The reply reached the guest as XML:
+`<key>Error</key><string>Missing or invalid required option: BIKData</string>`
+
+That is a missing-parameter error, not a refusal of the guest.
+
+## Host side
+
+`VZMacPlatformConfiguration` has private `_setStrongIdentityEnabled:` and
+`_setFairPlayEnabled:`. With strong identity on, Virtualization issues the
+sandbox extension `com.apple.virtualization.extension.strong-identity`
+(`com.apple.Virtualization.VirtualMachine.sb`) and spawns
+`AppleVirtualPlatform.Identity.Virtio.vzplugin`.
+
+That plugin's message handler
+(`AppleVirtualPlatformIdentityDeviceMessageHandler.mm`) switches on
+`messageType`; type 2 is an *unstructured* message carrying an inner
+subsystem. It dispatches through a table of 8 entries, of which only two are
+populated:
+
+| Inner subsystem | Handler |
+| --- | --- |
+| 6 | `DeviceIdentityProcessVMRequest(NSData *xmlPlist)` |
+| 7 | `IDSProcessVMRequest(NSData *xmlPlist)` |
+
+The plugin forwards the guest's plist to the host framework unmodified. It
+never inspects the guest's OS.
+
+## Guest side
+
+The guest kernel carries the whole transport: `AppleVirtualPlatformIdentity`
+`VirtioMessenger` (virtio `0x1a0c106b`), `IdentityService` and
+`IdentityUserClient` are present and matched in both `vphone600` and
+`vresearch101` kernelcaches.
+
+What customer iOS does **not** ship is the userland framework.
+`mobileactivationd` and `DeviceIdentity` soft-link
+`/AppleInternal/Library/Frameworks/AppleVirtualPlatform.framework`, which does
+not exist on a release image, so their VM code paths are dead. Reusing Apple's
+macOS build is not viable: both `ipsw dyld extract` and Apple's own
+`/usr/lib/dsc_extractor.bundle` emit the dylib with fixups pre-applied and no
+`LC_DYLD_INFO`/`LC_DYLD_CHAINED_FIXUPS`, so dyld refuses it.
+
+Talking to the user client directly works instead.
+
+## Wire protocol
+
+`TransportHeader` is the first 32 bytes of the message, little-endian. Field
+names are from the kernel's own assert strings
+(`AppleVirtualPlatformProtocolMessage.cpp`).
+
+| Offset | Field |
+| --- | --- |
+| 0x00 | `_version` |
+| 0x04 | `_subsystem` |
+| 0x08 | `_messageType` |
+| 0x0c | `_transportLen` |
+| 0x10 | `_messageLen` |
+| 0x14 | `_bufferLen` |
+| 0x18 | segment count |
+| 0x1c | segment array offset |
+
+`transportHeaderIsValid` enforces:
+
+```
+expectedVersion = (_messageType == 1 && _subsystem == 4) ? 1 : 2
+require _version == expectedVersion
+require _transportLen == 32 + _messageLen + _bufferLen      // os_add_overflow checked
+```
+
+The decoder then places the fixed message at `buf + 32`, the segment
+descriptor array at `buf + 32 + segArrayOff`, and the segment data at
+`buf + 32 + _messageLen`. Each descriptor is 16 bytes, `{u64 iov_base; u64
+iov_len}`; `iov_base` is filled in by the decoder, and the segment lengths
+must consume `_bufferLen` exactly or decode fails.
+
+### Subsystems
+
+| `_subsystem` | Meaning |
+| --- | --- |
+| 3 | `kAppleVirtualPlatformMessageSubsystemUserClient` — local to the kernel, reached with selector 0. Only `messageType` 1 exists, `_messageLen` must be 1, and it replies `_messageLen` 2. Never reaches the host. |
+| 4 | Guest→host channel, reached with selector 1, `messageType` 2 (unstructured). Carries the inner subsystem. |
+
+### User client
+
+`AppleVirtualPlatformIdentityService` publishes
+`AppleVirtualPlatformIdentityUserClient`. `IOServiceOpen` succeeds unentitled.
+`externalMethod` tail-calls `dispatchExternalMethod` with a two-entry
+`IOExternalMethodDispatch2022` array; both entries accept variable-size
+structure input and output.
+
+Entitlements are enforced in two separate places, which is easy to miss:
+
+- The dispatch table gates **selector 0** on
+  `com.apple.private.AppleVirtualPlatformIdentity`. Selector 1 has no table
+  entitlement.
+- The handler *additionally* checks `requiredEntitlements[subsystem]`
+  (`AppleVirtualPlatformIdentityUserClient.cpp:75`), indexed by the **inner**
+  subsystem. Inner subsystem 6 requires `com.apple.mobileactivationd.spi`;
+  inner subsystem 7 requires `com.apple.private.ids.vm`. These are the same
+  entitlements the real clients carry.
+
+So selector 1 is not actually open to any caller.
+
+## Reaching the host from a guest binary
+
+Build arm64e against the iPhoneOS SDK, sign ad hoc with
+`com.apple.private.AppleVirtualPlatformIdentity`,
+`com.apple.private.AppleVirtualPlatformIdentity.GuestToHost`,
+`com.apple.private.AppleVirtualPlatformHostInfo`,
+`com.apple.mobileactivationd.spi` and `com.apple.private.ids.vm`. AMFI on a
+rootful JB guest honours ad hoc entitlements.
+
+Then `IOConnectCallStructMethod(conn, 1, msg, len, out, &outLen)` with:
+
+```
+header  = { version 2, subsystem 4, messageType 2,
+            transportLen 0x20 + 20 + xmlLen,
+            messageLen 20, bufferLen xmlLen,
+            segCount 1, segArrayOff 4 }
+buf+0x20: u32 innerSubsystem = 6
+buf+0x24: u64 iov_base = 0
+buf+0x2c: u64 iov_len  = xmlLen
+buf+0x34: the XML plist
+```
+
+The body is an XML property list (`NSPropertyListSerialization` format 100),
+matching `libavp_send_host_message` in `mobileactivationd`, which adds a
+`HostProcessName` key before sending. The reply arrives in the output buffer
+as the same 32-byte header followed by an XML plist.
+
+The two operations `mobileactivationd` uses are
+`CopyVMHostCertificateRequest`, whose reply carries `Value` → `RKCertification`,
+and a host-key signature request keyed on `BIKData`.
+
+## What still blocks sign-in
+
+`Value` in `CopyVMHostCertificateRequest` is the output of
+`AppleVirtualPlatformGuestCopyStrongIdentityData`, and it must contain
+`BIKData`. That data derives from the host key, and on this guest the host key
+is not present: `GuestHasHostKey()` reads the `HostKey` property of
+`AppleVirtualPlatformARMPE` and it is absent. The kernel never publishes that
+property on either platform — on macOS guests it is written by guest userland
+(`AppleVirtualPlatformSystemService.xpc`, `lockWithHostKeyData:signature:reply:`).
+
+Separately, a baseline sign-in attempt on this guest fails with
+"Verification Failed". `akd` reaches Apple over SRP and runs
+`SignAndAttestation`, but `featureaccessd` shows no attestation material is
+available:
+
+```
+Failed to copy activation record.
+Legacy BAA signer failed: This platform is not supported for legacy BAA signing
+AuthKit BAA signer failed: No attestation headers were added by AuthKit
+Both AuthKit and legacy BAA signers failed
+```
+
+The guest is hacktivated and has no activation record, so there is no BAA
+certificate to sign with. Supplying `BIKData` and obtaining `RKCertification`
+is the next step; whether Apple will issue an activation for a VM that claims
+an iPhone identity while its attestation chains to a Mac host's SEP is
+untested and is the open question.
+
+## Reproducing
+
+`vm config` does not expose strong identity. It is currently set
+unconditionally in `VPhoneVirtualMachine.makeConfiguration`, so every machine
+on a bundle built from that tree gets it. Gating it behind a per-machine
+option is unfinished.
