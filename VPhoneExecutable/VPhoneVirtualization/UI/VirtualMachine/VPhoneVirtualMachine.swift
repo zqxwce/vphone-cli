@@ -1,6 +1,7 @@
 import Dynamic
 import Foundation
 import os
+import Security
 import Virtualization
 import VPhoneCoreKit
 
@@ -643,6 +644,48 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         }
     }
 
+    static func dumpKeychain() {
+        var q: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecAttrAccessGroup as String: "avp-host-identities",
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        if let p = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "kSecUseSystemKeychainAlways") {
+            let name = p.assumingMemoryBound(to: CFString.self).pointee as String
+            q[name] = true
+            hkLog("using system-keychain key: \(name)")
+        } else {
+            hkLog("kSecUseSystemKeychainAlways not found")
+        }
+        var out: CFTypeRef?
+        let st = SecItemCopyMatching(q as CFDictionary, &out)
+        hkLog("keychain query (avp-host-identities) status=\(st)")
+        if let arr = out as? [[String: Any]] {
+            hkLog("  items=\(arr.count)")
+            for (i, it) in arr.prefix(6).enumerated() {
+                let keys = it.keys.sorted().joined(separator: ",")
+                let lbl = it["labl"] ?? it[kSecAttrLabel as String] ?? "-"
+                let tag = it["atag"] ?? it[kSecAttrApplicationTag as String] ?? "-"
+                hkLog("  [\(i)] labl=\(lbl) atag=\(tag) attrs=\(keys)")
+            }
+        } else if out != nil {
+            hkLog("  non-array result: \(String(describing: out))")
+        }
+        // also without the access-group restriction
+        var q2: [String: Any] = [
+            kSecClass as String: kSecClassKey,
+            kSecReturnAttributes as String: true,
+            kSecMatchLimit as String: kSecMatchLimitAll,
+        ]
+        if let p = dlsym(UnsafeMutableRawPointer(bitPattern: -2), "kSecUseSystemKeychainAlways") {
+            q2[p.assumingMemoryBound(to: CFString.self).pointee as String] = true
+        }
+        var out2: CFTypeRef?
+        let st2 = SecItemCopyMatching(q2 as CFDictionary, &out2)
+        hkLog("keychain query (all system keys) status=\(st2) items=\((out2 as? [Any])?.count ?? -1)")
+    }
+
     static func probeHostKeyProvisioning(ecid: UInt64) {
         let paths = [
             "/System/Library/PrivateFrameworks/AppleVirtualPlatform.framework/AppleVirtualPlatform",
@@ -667,6 +710,7 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         let data = unsafeBitCast(cs, to: CreateFn.self)(&err)
         if let d = data?.takeRetainedValue() {
             hkLog("created \(CFDataGetLength(d)) bytes")
+            try? (d as Data).write(to: URL(fileURLWithPath: "/tmp/vphone-hostkey-created.bin"))
             let blob = d as NSData
             for name in ["AppleVirtualPlatformHostKeyData", "AppleVirtualPlatformHostKey"] {
                 guard let cls = NSClassFromString(name) as? NSObject.Type else {
@@ -699,6 +743,7 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
                         let cur = m.perform(NSSelectorFromString("currentHostKey"))?.takeUnretainedValue()
                         hkLog("currentHostKey -> \(cur == nil ? "nil" : "ok")")
                         let rep = m.perform(NSSelectorFromString("dataRepresentation"))?.takeUnretainedValue()
+                        Self.dumpKeychain()
                         if let r = rep as? NSData {
                             hkLog("dataRepresentation = \(r.length) bytes")
                             try? (r as Data).write(to: URL(fileURLWithPath: "/tmp/vphone-hostkeydata.bin"))
@@ -724,6 +769,12 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
                     }
                     free(list)
                     hkLog("\(name) methods: \(sels.sorted().joined(separator: ", "))")
+                if name == "AppleVirtualPlatformHostKey",
+                   let rep = inst.perform(NSSelectorFromString("dataRepresentationWithError:"), with: nil)?
+                       .takeUnretainedValue() as? NSData {
+                    hkLog("HostKey.dataRepresentationWithError: = \(rep.length) bytes")
+                    try? (rep as Data).write(to: URL(fileURLWithPath: "/tmp/vphone-hostkey-own.bin"))
+                }
                 }
             }
         } else if let e = err?.takeRetainedValue() {

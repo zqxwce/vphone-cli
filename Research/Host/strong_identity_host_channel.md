@@ -287,3 +287,63 @@ before its plugin logs again.
 A guest probe signed with entitlements gets a restricted filesystem view:
 `fopen` on a path under `/var/root` returns `ENOENT` as root even though the
 file is there. Pass payloads as hex arguments instead.
+
+## The working sequence
+
+Two representations of a host key exist and they are not interchangeable.
+`AppleVirtualPlatformHostKeyData.dataRepresentation` is 475 bytes and wraps the
+chip ID and ECID; the plugin does not accept it. What
+`-[AppleVirtualPlatformHostKey initWithDataRepresentation:error:]` wants is the
+324-byte form, which is what both `AppleVirtualPlatformHostKeyDataCreate` and
+`-[AppleVirtualPlatformHostKey dataRepresentationWithError:]` return.
+
+With the 324-byte blob, three transactions on one user client connection
+produce the full activation material. The order matters: the first establishes
+the plugin's `_hostKey` for the session, and the other two fail without it.
+
+```
+1  setGuestIdentity
+   subsystem 4, type 3, messageLen 28, segArrayOff 12, numBuffers 1
+   message { u32 chipID = 0xFE01 @0; u64 ecid @4; u64 iov_base @12; u64 iov_len @20 }
+   buffer  324-byte host key representation
+   reply   20-byte guest UDID
+
+2  strong identity data
+   subsystem 4, type 4, messageLen 17, segArrayOff 1, numBuffers 1
+   message byte 0 = 1 (refresh; 0 reads the cache and comes back empty)
+   reply   binary plist: LeafCertificate, IntermediateCertificate,
+           ProductVersion, HostKey, BuildVersion
+
+3  host certificate
+   subsystem 4, type 2, messageLen 20, segArrayOff 4, numBuffers 1
+   message { u32 innerSubsystem = 6 @0; u64 iov_base @4; u64 iov_len @12 }
+   buffer  XML plist { Command = CopyVMHostCertificateRequest;
+                       Value = <the plist from step 2>; HostProcessName = ... }
+   reply   XML plist { Value = { RKCertification = <2282 bytes> } }
+```
+
+The leaf certificate is issued by `Basic Attestation User Sub CA1` under
+`Basic Attestation User Root CA`, carries `OU = BAA Certification`, and its
+common name is the guest UDID returned by step 1. `RKCertification` is the value
+`vm_copy_host_certificate` in `mobileactivationd` reads out of
+`reply["Value"]["RKCertification"]`.
+
+So the material a guest needs for BAA attestation is reachable, and the
+"Both AuthKit and legacy BAA signers failed" path that defeats sign-in is
+failing for want of exactly this.
+
+## What is still missing
+
+Nothing in the system uses any of it. `akd`, `mobileactivationd` and AuthKit
+reach this material through
+`AppleVirtualPlatformGuestCopyStrongIdentityData` in the AppleInternal
+framework, which a release iOS image does not carry, so their VM paths are
+dead code. `GuestHasHostKey()` also still answers false for them, because the
+`HostKey` property on the platform expert is never written.
+
+Closing that gap means a guest shim at the AppleInternal path exporting the
+seven functions and four option constants over the protocol above. The protocol
+is fully known; what is unsettled is how the shim should obtain the 324-byte
+host key blob, which today is minted on the host by `vphone-vm` and handed over
+by hand. Publishing it as the platform expert's `HostKey` property would match
+what the guest side expects to find.
