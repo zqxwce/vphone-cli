@@ -7,7 +7,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
+#define SHARED_SI_PATH "/private/var/tmp/avp-strongidentity.bin"
 #define HOSTKEY_PATH "/AppleInternal/Library/Frameworks/AppleVirtualPlatform.framework/hostkey.bin"
 #define LOGF(fmt, ...) os_log(OS_LOG_DEFAULT, "[avpshim] " fmt, ##__VA_ARGS__)
 
@@ -15,6 +18,9 @@ CFStringRef kAppleVirtualPlatformGuestStrongIdentityOptionSynchronous = CFSTR("S
 CFStringRef kAppleVirtualPlatformGuestStrongIdentityOptionCachedOnly = CFSTR("CachedOnly");
 CFStringRef kAppleVirtualPlatformGuestStrongIdentityOptionIgnoreCache = CFSTR("IgnoreCache");
 CFStringRef kAppleVirtualPlatformGuestStrongIdentityOptionSynchronousTimeoutNsec = CFSTR("SynchronousTimeoutNsec");
+
+static void log_dict(const char *tag, CFDictionaryRef dict, int depth);
+static void log_plist(const char *tag, CFDataRef d);
 
 static void p32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
 static void p64(uint8_t *p, uint64_t v) { memcpy(p, &v, 8); }
@@ -128,6 +134,38 @@ Boolean AppleVirtualPlatformGuestHasHostKey(void) {
     return has;
 }
 
+
+// The host rebuilds the strong identity bundle on every refresh and the bytes
+// differ each time. akd signs BIKData over its copy while mobileactivationd
+// obtains a certificate over its own, and the server then rejects the
+// signature. Keep one copy on disk so every process sees identical bytes.
+static CFDataRef shared_si_load(void) {
+    FILE *f = fopen(SHARED_SI_PATH, "rb");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n <= 0) { fclose(f); return NULL; }
+    uint8_t *b = malloc(n);
+    size_t rd = fread(b, 1, n, f);
+    fclose(f);
+    if (rd != (size_t)n) { free(b); return NULL; }
+    CFDataRef d = CFDataCreate(kCFAllocatorDefault, b, n);
+    free(b);
+    return d;
+}
+
+static void shared_si_store(CFDataRef d) {
+    char tmp[256];
+    snprintf(tmp, sizeof tmp, "%s.%d", SHARED_SI_PATH, getpid());
+    FILE *f = fopen(tmp, "wb");
+    if (!f) { LOGF("shared cache: cannot write %s", tmp); return; }
+    fwrite(CFDataGetBytePtr(d), 1, CFDataGetLength(d), f);
+    fclose(f);
+    chmod(tmp, 0666);
+    if (rename(tmp, SHARED_SI_PATH) != 0) { unlink(tmp); LOGF("shared cache: rename failed"); return; }
+    chmod(SHARED_SI_PATH, 0666);
+    LOGF("shared cache: stored %ld bytes", (long)CFDataGetLength(d));
+}
+
 static CFDataRef gCachedIdentity = NULL;
 
 CFDataRef AppleVirtualPlatformGuestCopyStrongIdentityData(CFDictionaryRef options, CFErrorRef *error) {
@@ -137,17 +175,28 @@ CFDataRef AppleVirtualPlatformGuestCopyStrongIdentityData(CFDictionaryRef option
     // Cache the first answer and reuse it unless the caller asks us not to.
     int ignoreCache = 0;
     if (options) {
+        LOGF("CopyStrongIdentityData options:");
+        log_dict("OPT", options, 1);
         CFTypeRef v = CFDictionaryGetValue(options, kAppleVirtualPlatformGuestStrongIdentityOptionIgnoreCache);
         if (v == kCFBooleanTrue) ignoreCache = 1;
     }
-    pthread_mutex_lock(&gLock);
-    if (gCachedIdentity && !ignoreCache) {
-        CFDataRef c = (CFDataRef)CFRetain(gCachedIdentity);
-        pthread_mutex_unlock(&gLock);
-        LOGF("strong identity %ld bytes (cached)", (long)CFDataGetLength(c));
-        return c;
+    int cachedOnly = 0;
+    if (options) {
+        CFTypeRef c = CFDictionaryGetValue(options, kAppleVirtualPlatformGuestStrongIdentityOptionCachedOnly);
+        if (c == kCFBooleanTrue) cachedOnly = 1;
     }
-    pthread_mutex_unlock(&gLock);
+    if (!ignoreCache) {
+        CFDataRef shared = shared_si_load();
+        if (shared) {
+            LOGF("strong identity %ld bytes (shared cache)", (long)CFDataGetLength(shared));
+            return shared;
+        }
+    }
+    if (cachedOnly) {
+        LOGF("CachedOnly requested but no shared cache yet");
+        if (error) *error = CFErrorCreate(kCFAllocatorDefault, kCFErrorDomainPOSIX, 2, NULL);
+        return NULL;
+    }
     pthread_mutex_lock(&gLock);
     if (!avp_set_guest_identity()) {
         pthread_mutex_unlock(&gLock);
@@ -166,48 +215,65 @@ CFDataRef AppleVirtualPlatformGuestCopyStrongIdentityData(CFDictionaryRef option
     }
     CFDataRef out = CFDataCreate(kCFAllocatorDefault, r + 32 + rm, rb);
     free(r);
-    pthread_mutex_lock(&gLock);
-    if (gCachedIdentity) CFRelease(gCachedIdentity);
-    gCachedIdentity = (CFDataRef)CFRetain(out);
-    pthread_mutex_unlock(&gLock);
-    LOGF("strong identity %u bytes (fresh, cached)", rb);
+    shared_si_store(out);
+    LOGF("strong identity %u bytes (fresh)", rb);
     return out;
 }
 
 
 // Log the shape of a plist payload so the request flow is visible in the log.
+static void log_value(const char *tag, const char *key, CFTypeRef v, int depth);
+
+static void log_dict(const char *tag, CFDictionaryRef dict, int depth) {
+    CFIndex n = CFDictionaryGetCount(dict);
+    const void **keys = malloc(sizeof(void *) * n);
+    const void **vals = malloc(sizeof(void *) * n);
+    CFDictionaryGetKeysAndValues(dict, keys, vals);
+    for (CFIndex i = 0; i < n; i++) {
+        char kb[160] = {0};
+        if (CFGetTypeID(keys[i]) == CFStringGetTypeID())
+            CFStringGetCString((CFStringRef)keys[i], kb, sizeof kb, kCFStringEncodingUTF8);
+        log_value(tag, kb, vals[i], depth);
+    }
+    free(keys); free(vals);
+}
+
+static void log_value(const char *tag, const char *key, CFTypeRef v, int depth) {
+    const char *pad = depth == 0 ? "" : (depth == 1 ? "  " : "    ");
+    CFTypeID t = CFGetTypeID(v);
+    if (t == CFStringGetTypeID()) {
+        char vb[320] = {0};
+        CFStringGetCString((CFStringRef)v, vb, sizeof vb, kCFStringEncodingUTF8);
+        LOGF("%s: %s%s = \"%s\"", tag, pad, key, vb);
+    } else if (t == CFDataGetTypeID()) {
+        CFIndex len = CFDataGetLength((CFDataRef)v);
+        const UInt8 *b = CFDataGetBytePtr((CFDataRef)v);
+        char head[49] = {0};
+        for (CFIndex i = 0; i < len && i < 16; i++) snprintf(head + i * 3, 4, "%02x ", b[i]);
+        LOGF("%s: %s%s = <data %ld bytes: %s>", tag, pad, key, (long)len, head);
+    } else if (t == CFBooleanGetTypeID()) {
+        LOGF("%s: %s%s = %s", tag, pad, key, v == kCFBooleanTrue ? "true" : "false");
+    } else if (t == CFNumberGetTypeID()) {
+        long long n = 0; CFNumberGetValue((CFNumberRef)v, kCFNumberLongLongType, &n);
+        LOGF("%s: %s%s = %lld", tag, pad, key, n);
+    } else if (t == CFDictionaryGetTypeID()) {
+        LOGF("%s: %s%s = dict {", tag, pad, key);
+        if (depth < 2) log_dict(tag, (CFDictionaryRef)v, depth + 1);
+        LOGF("%s: %s}", tag, pad);
+    } else if (t == CFArrayGetTypeID()) {
+        CFIndex n = CFArrayGetCount((CFArrayRef)v);
+        LOGF("%s: %s%s = <array %ld>", tag, pad, key, (long)n);
+    } else {
+        LOGF("%s: %s%s = <type %ld>", tag, pad, key, (long)t);
+    }
+}
+
 static void log_plist(const char *tag, CFDataRef d) {
     if (!d) { LOGF("%s: (nil)", tag); return; }
     CFPropertyListRef pl = CFPropertyListCreateWithData(kCFAllocatorDefault, d, 0, NULL, NULL);
     if (!pl) { LOGF("%s: %ld bytes, not a plist", tag, (long)CFDataGetLength(d)); return; }
-    if (CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
-        CFDictionaryRef dict = (CFDictionaryRef)pl;
-        CFIndex n = CFDictionaryGetCount(dict);
-        const void **keys = malloc(sizeof(void *) * n);
-        const void **vals = malloc(sizeof(void *) * n);
-        CFDictionaryGetKeysAndValues(dict, keys, vals);
-        for (CFIndex i = 0; i < n; i++) {
-            char kb[128] = {0};
-            if (CFGetTypeID(keys[i]) == CFStringGetTypeID())
-                CFStringGetCString((CFStringRef)keys[i], kb, sizeof kb, kCFStringEncodingUTF8);
-            CFTypeID t = CFGetTypeID(vals[i]);
-            if (t == CFStringGetTypeID()) {
-                char vb[256] = {0};
-                CFStringGetCString((CFStringRef)vals[i], vb, sizeof vb, kCFStringEncodingUTF8);
-                LOGF("%s: %s = \"%s\"", tag, kb, vb);
-            } else if (t == CFDataGetTypeID()) {
-                LOGF("%s: %s = <data %ld bytes>", tag, kb, (long)CFDataGetLength((CFDataRef)vals[i]));
-            } else if (t == CFDictionaryGetTypeID()) {
-                CFIndex m = CFDictionaryGetCount((CFDictionaryRef)vals[i]);
-                LOGF("%s: %s = <dict %ld keys>", tag, kb, (long)m);
-            } else {
-                LOGF("%s: %s = <other type>", tag, kb);
-            }
-        }
-        free(keys); free(vals);
-    } else {
-        LOGF("%s: plist of non-dict type", tag);
-    }
+    if (CFGetTypeID(pl) == CFDictionaryGetTypeID()) log_dict(tag, (CFDictionaryRef)pl, 0);
+    else LOGF("%s: plist of non-dict type", tag);
     CFRelease(pl);
 }
 
@@ -241,9 +307,91 @@ CFDataRef AppleVirtualPlatformSendSubsystemMessageToHost(uint32_t subsystem, CFD
 void AppleVirtualPlatformGuestDeleteStrongIdentityDataCache(void) {
     pthread_mutex_lock(&gLock);
     if (gCachedIdentity) { CFRelease(gCachedIdentity); gCachedIdentity = NULL; }
+    unlink(SHARED_SI_PATH);
     pthread_mutex_unlock(&gLock);
     LOGF("strong identity cache cleared");
 }
 CFDataRef AppleVirtualPlatformHostKeyDataCreate(CFErrorRef *error) { (void)error; return NULL; }
 Boolean AppleVirtualPlatformHostKeyDataIsValid(CFDataRef d) { return d && CFDataGetLength(d) > 0; }
 CFStringRef AppleVirtualPlatformHostKeyDataCopyUDID(CFDataRef d) { (void)d; return NULL; }
+
+#if __OBJC__
+#import <Foundation/Foundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
+
+// The vmbaa POST is made directly by mobileactivationd over NSURLSession, so the
+// only way to see what Apple is rejecting is from inside the process. Swizzle
+// the task constructors and dump the body of anything going to humbug.
+static void dump_req(NSURLRequest *req, const char *who) {
+    NSString *u = req.URL.absoluteString;
+    if (!u || [u rangeOfString:@"humb"].location == NSNotFound) return;
+    NSData *body = req.HTTPBody;
+    LOGF("POST %s url=%s bodyLen=%ld", who, u.UTF8String, (long)body.length);
+    for (NSString *k in req.allHTTPHeaderFields)
+        LOGF("POST hdr %s: %s", k.UTF8String,
+             [[req.allHTTPHeaderFields[k] description] UTF8String]);
+    if (!body.length) { LOGF("POST body: (empty / stream)"); return; }
+    id pl = [NSPropertyListSerialization propertyListWithData:body options:0 format:NULL error:nil];
+    if ([pl isKindOfClass:NSDictionary.class]) {
+        for (id k in (NSDictionary *)pl) {
+            id v = ((NSDictionary *)pl)[k];
+            if ([v isKindOfClass:NSData.class]) {
+                LOGF("POST body %s = <data %ld bytes>", [[k description] UTF8String], (long)[v length]);
+                // RKProperties carries the device description Apple verifies the
+                // signature against. Dump its identifiers to compare with the cert.
+                if ([[k description] isEqualToString:@"RKProperties"]) {
+                    id inner = [NSPropertyListSerialization propertyListWithData:v options:0 format:NULL error:nil];
+                    if ([inner isKindOfClass:NSDictionary.class]) {
+                        for (id ik in (NSDictionary *)inner) {
+                            id iv = ((NSDictionary *)inner)[ik];
+                            NSString *ks = [ik description];
+                            if ([iv isKindOfClass:NSData.class])
+                                LOGF("  RKProp %s = <data %ld: %s>", ks.UTF8String, (long)[iv length],
+                                     [[iv description] substringToIndex:MIN(60u,(unsigned)[[iv description] length])].UTF8String);
+                            else
+                                LOGF("  RKProp %s = %s", ks.UTF8String,
+                                     [[iv description] substringToIndex:MIN(120u,(unsigned)[[iv description] length])].UTF8String);
+                        }
+                    } else {
+                        NSString *t = [[NSString alloc] initWithData:v encoding:NSUTF8StringEncoding];
+                        if (t) LOGF("  RKProperties text head: %s",
+                                    [t substringToIndex:MIN(300u,(unsigned)t.length)].UTF8String);
+                    }
+                }
+            }
+            else
+                LOGF("POST body %s = %s", [[k description] UTF8String],
+                     [[v description] substringToIndex:MIN(160u, (unsigned)[[v description] length])].UTF8String);
+        }
+    } else {
+        NSString *txt = [[NSString alloc] initWithData:body encoding:NSUTF8StringEncoding];
+        LOGF("POST body (%ld bytes): %s", (long)body.length,
+             txt ? [txt substringToIndex:MIN(400u,(unsigned)txt.length)].UTF8String : "(binary)");
+    }
+}
+
+static IMP gOrigData, gOrigUpload;
+static id hooked_dataTask(id self, SEL _cmd, NSURLRequest *req, id handler) {
+    dump_req(req, "dataTask");
+    return ((id(*)(id, SEL, id, id))gOrigData)(self, _cmd, req, handler);
+}
+static id hooked_uploadTask(id self, SEL _cmd, NSURLRequest *req, NSData *body, id handler) {
+    dump_req(req, "uploadTask");
+    if (body.length) LOGF("POST uploadBody %ld bytes", (long)body.length);
+    return ((id(*)(id, SEL, id, id, id))gOrigUpload)(self, _cmd, req, body, handler);
+}
+
+__attribute__((constructor))
+static void avpshim_install_hooks(void) {
+    Class c = NSClassFromString(@"NSURLSession");
+    if (!c) return;
+    SEL d = @selector(dataTaskWithRequest:completionHandler:);
+    Method md = class_getInstanceMethod(c, d);
+    if (md) { gOrigData = method_getImplementation(md); method_setImplementation(md, (IMP)hooked_dataTask); }
+    SEL u = @selector(uploadTaskWithRequest:fromData:completionHandler:);
+    Method mu = class_getInstanceMethod(c, u);
+    if (mu) { gOrigUpload = method_getImplementation(mu); method_setImplementation(mu, (IMP)hooked_uploadTask); }
+    LOGF("network hooks installed (data=%p upload=%p)", gOrigData, gOrigUpload);
+}
+#endif
