@@ -920,3 +920,68 @@ the same way.
 - `scratchpad/verify_patches.sh <vm>` reports whether both gate patches are
   actually present on a stopped machine's disk. Use it after every install:
   twice in this session a patch was believed applied when it was not.
+
+## The host key must belong to the machine using it (2026-12-03)
+
+`minimal272` failed every BAA attempt with
+
+```
+[avpshim] setGuestIdentity failed kr=0x35
+VMHostBAASigning  Error=-1
+Error getting signature from host: …Code=-1
+```
+
+because its guest `hostkey.bin` held **`standard272`'s** host key. The host mints
+a key per machine (`initWithMaxDataSize:chipID:ecid:error:`), so a guest
+presenting another VM's key is refused. `/tmp/vphone-hostkey-own.bin` is reused
+if present, which is what carried the wrong key across machines.
+
+Fix: move the pinned blob aside, boot the machine so the host mints for its ECID
+(`[hostkey] minting for chipID=0xFE01 ecid=0xf12fc69d19c40556`), then copy the
+new `/tmp/vphone-hostkey-own.bin` into that guest's
+`/AppleInternal/Library/Frameworks/AppleVirtualPlatform.framework/hostkey.bin`
+offline. After that `setGuestIdentity` succeeds, the host returns
+`RKCertification`, and the POST goes out.
+
+Note `kr=0x35` here was **not** a sandbox filter after all - it was the host
+refusing to sign for a guest whose key it did not issue. Adding AVP entitlements
+to `FindMyDeviceIdentityXPCService` changed nothing and was not needed.
+
+### The Data volume cannot be mounted offline
+
+`mount_apfs` on the guest's Data volume fails with `Illegal byte sequence` - it
+is the data-protection volume. So the shim's cache at
+`/private/var/tmp/avp-strongidentity.bin` cannot be cleared from the host while
+the machine is off. Use the `IgnoreCache` option instead.
+
+## The nonce is NOT what Apple rejects
+
+With the machine personalised against the genuine
+`snon 35214203e478e65352bb9f32891111f8680a67af`, Apple still answers:
+
+```
+RESP status=400  HUMBUG_XHEADER_STATUS: 123
+-----BEGIN ERROR-----
+29:ECC signature verification failed: input data incorrect.
+-----END ERROR-----
+```
+
+**And the request that produced it proves the point by construction.** It came
+from `accessoryd`, not `akd` - an MFi certificate request
+(`AppID = com.apple.accessoryd`, `CertType = 1`, 10803 bytes) which carries
+
+- **no `Image4Manifest` and therefore no `snon` at all**
+- no `VMHostIdentityCertificate`
+
+yet fails with the **identical** error as the 30038-byte activation request that
+does carry both. A request with no manifest and no nonce cannot be failing
+*because of* the manifest or the nonce.
+
+What the two request types share is exactly: `SIKPub` (97 B P-384),
+`scrtAttestation = 1`, and the SEP attestation. That is now the only remaining
+candidate, and it is the same one the offline payload verification pointed at
+when `RKPropertiesSignature` verified and `RKCertification` did not.
+
+**So the OpenSEP seed patch, while a real fix to a real defect - every machine
+shipped the same SecurityNonce - is not the fix for this.** Recorded here so the
+hypothesis is not re-opened a third time.
