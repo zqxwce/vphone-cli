@@ -24,6 +24,10 @@ public enum FirmwareGuestIdentityPatchSet {
     /// Preboot device tree, run by `cfw install`.
     public static let prebootDeviceTreeIdentity = "preboot-exp-devicetree_identity"
 
+    /// The shared-cache select between `DeviceIdentity`'s virtual and physical
+    /// client allowlists, run by `cfw install`.
+    public static let deviceIdentityClientAllowlist = "dyld-exp-deviceidentity_client_allowlist"
+
     public static let manifest = VPhonePatchSetManifest(
         identifier: identifier,
         name: "Guest Identity",
@@ -57,6 +61,18 @@ public enum FirmwareGuestIdentityPatchSet {
                 entries to iPhone17,3 / D47. Off by default with the other identity rewrites.
                 """,
                 target: .prebootDeviceTree,
+            ),
+            VPhonePatchDeclaration(
+                identifier: deviceIdentityClientAllowlist,
+                title: "DeviceIdentity client allowlist",
+                summary: """
+                Makes DeviceIdentity's client allowlist consult the 147-entry physical list \
+                instead of the 20-entry virtual one. The check runs in the calling process, \
+                so on a VM it refuses FindMyDeviceIdentityXPCService before any XPC reaches \
+                mobileactivationd, and activation never builds a BAA request. Off by default: \
+                it widens which processes may ask for a device identity.
+                """,
+                target: .dyldSharedCache,
             ),
             VPhonePatchDeclaration(
                 identifier: "dyld-cfw-camera",

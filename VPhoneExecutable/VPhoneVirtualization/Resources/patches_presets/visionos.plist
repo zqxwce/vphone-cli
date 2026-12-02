@@ -122,6 +122,7 @@
 			<string>dyld-cfw-text_recognition_ane</string>
 			<string>dyld-exp-homeview_environment_service</string>
 			<string>dyld-exp-hv_vmm</string>
+			<string>dyld-exp-deviceidentity_client_allowlist</string>
 			<string>dyld-exp-ios16_mach_ports_lookup</string>
 			<string>dyld-exp-mis_trust_auth</string>
 			<string>dyld-exp-settings_software_update_row</string>

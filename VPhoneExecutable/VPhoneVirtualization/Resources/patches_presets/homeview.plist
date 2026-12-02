@@ -94,6 +94,7 @@
 			<string>dyld-cfw-gles_blit_orientation</string>
 			<string>dyld-cfw-gles_depth_clip</string>
 			<string>dyld-exp-hv_vmm</string>
+			<string>dyld-exp-deviceidentity_client_allowlist</string>
 			<string>dyld-exp-mis_trust_auth</string>
 			<string>dyld-exp-settings_software_update_row</string>
 			<string>kernel-boot-arm64e_x1</string>

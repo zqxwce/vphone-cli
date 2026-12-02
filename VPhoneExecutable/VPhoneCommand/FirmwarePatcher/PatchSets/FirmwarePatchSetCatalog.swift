@@ -202,6 +202,9 @@ public enum FirmwarePatchSetCatalog {
         "devicetree-exp-arm_io_device_type",
         "devicetree-exp-arm_io_soc_generation",
         FirmwareGuestIdentityPatchSet.prebootDeviceTreeIdentity,
+        // Widens which processes may ask DeviceIdentity for a device identity on a
+        // VM, so it is opt-in like the rest of the identity rewrites.
+        FirmwareGuestIdentityPatchSet.deviceIdentityClientAllowlist,
     ]
 
     /// The `hv_vmm_present` concealment, which is one patch in everything but name
