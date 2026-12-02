@@ -871,3 +871,52 @@ patcher against an already-patched binary fails the pattern match.
 `VMHostBAASigning Error=-1`, `Error getting signature from host`), so no vmbaa
 POST is produced, and `standard272` with the same shim binary works. Minting a
 fresh host key for the new ECID did not change it. Root cause not yet found.
+
+### The gate exists TWICE - the one that fires is in the dyld cache
+
+Patching both gates in `mobileactivationd` and verifying them on disk still
+left activation failing with
+`FindMyDeviceIdentityXPCService is not allowed to use this API`, with
+`mobileactivationd` confirmed running from the patched
+`/usr/libexec/mobileactivationd` (pid 203, `processes.list`).
+
+The reason: **`DeviceIdentity` carries its own copy of the same check**, and it
+runs **client side**, inside the calling process, before any XPC reaches the
+daemon. `ipsw dyld str <dsc> "is not allowed to use this API"` attributes the
+message to `image=DeviceIdentity`, and the function is byte-for-byte the same
+shape as the daemon's:
+
+```asm
+0x22c4ea79c  BL   _is_virtual_machine
+0x22c4ea7a0  ADRL X8, _isSupportedDeviceIdentityClient.virtualDeviceSupportedList
+0x22c4ea7a8  ADRL X9, _isSupportedDeviceIdentityClient.physicalDeviceSupportedList
+0x22c4ea7b0  CMP  W0, #0
+0x22c4ea7b4  CSEL X8, X8, X9, NE        <- same patch: mov x8, x9
+0x22c4ea7cc  TBZ  W0, #0, <fail>
+```
+
+So the daemon-side patches are necessary but not sufficient: any client that is
+not in the 20-entry virtual list is refused *in its own address space*, which
+is why `akd` (present in both lists) could reach `vmbaa` on `standard272` while
+`FindMyDeviceIdentityXPCService` (physical list only) never could.
+
+Fixing it means patching `DeviceIdentity` inside the guest's dyld shared cache.
+The project already ships DSC patches of this kind (`dyld-exp-*` identifiers in
+the presets), so this belongs there as a declared patch rather than another
+hand-edit. The byte pattern is the same one `scratchpad/patch_mad.sh` uses
+(`7100001f 9a891108` followed by the `ldr x0` tail), so the site can be located
+the same way.
+
+### Process notes that cost real time here
+
+- `umount -f` on a guest volume **discards unsynced writes**: an entire
+  instrumentation install silently reverted while appearing to have succeeded.
+  Always `sync`, pause, then plain `umount`.
+- Re-adding the AVP entitlements to a `.prepatch` copy taken from an
+  already-instrumented machine yields
+  `AMFIUnserializeXML: duplicate dictionary key`; `codesign` then fails and
+  `set -e` aborts the installer with no visible error unless its full output is
+  read. `install_instrumentation.sh` now adds them only when missing.
+- `scratchpad/verify_patches.sh <vm>` reports whether both gate patches are
+  actually present on a stopped machine's disk. Use it after every install:
+  twice in this session a patch was believed applied when it was not.
