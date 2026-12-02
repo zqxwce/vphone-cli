@@ -1035,3 +1035,97 @@ Everything in the request now verifies except the AEAD-sealed SEP attestation:
 | `Image4Manifest` | Apple-signed RSA-4096; and absent entirely from a request that fails the same way |
 | `snon` | genuine per-machine, tested end to end — not the cause |
 | **`RKCertification`** | **the only unexplained ECC element** |
+
+## Activation now fails at `drmHandshake` with HTTP 500 (2026-12-03)
+
+With the DSC allowlist patch, both `mobileactivationd` gates and the forced-UIK
+attestation patch in place on `minimal272`, Setup gets *past* every gate this
+document was chasing and dies on the wire instead.
+
+### How to drive it
+
+The screen sleeps, and taps on a sleeping screen are silently discarded - that
+cost a whole round of "no request was captured" results. Always wake first and
+confirm with `ui.describe` that `screen_off` is false:
+
+```sh
+guest rpc <vm> input.button '{"name":"power"}'   # wake
+guest rpc <vm> screen.unlock '{}'                # -> {"locked":false,"screen_off":false}
+guest rpc <vm> input.tap '{"x":197,"y":727}'     # "Try Again" on the failure screen
+```
+
+`ui.describe` also returns a base64 JPEG, so the screen can be read without
+`screen.screenshot`. Note `ui.ocr` is unavailable on these guests ("System text
+recognition is unavailable on this device"), so screens must be read as images.
+
+A guest shell is **not** available on `minimal`/`standard` presets - there is no
+`/bin/sh`. `processes.spawn` only admits `launchctl`, `log` and `ps`. Use
+`files.list` / `files.read` / `files.find` for on-guest inspection; they need no
+shell. (`script.eval` exposes an unrestricted `proc.run`, but it still needs a
+real executable to run, so it does not help here.)
+
+### The sequence
+
+```
+BEGIN [20]: ActivationFindMyIdentity
+  FRAMEWORK API: identityForPasscodeActivationUnlockWithContext:completion:
+  Error ... "Failed to copy certificate info."
+    -> "Failed to copy VM host certificate."
+      -> "Failed to receive response."
+        -> "Failed to send message to host."
+  Error creating baa request : ... (same chain)
+END [20] 0.005431s
+BEGIN [21]: ActivationCreateSessionRequest
+END [21] 0.019110s                      <- succeeds
+BEGIN [22]: ActivationSendRequest
+  https://albert.apple.com/deviceservices/drmHandshake
+  received response, status 500
+  {request_bytes=35574, response_status=500, response_bytes=419,
+   transaction_duration_ms=760, protocol="http/1.1"}
+END [22] 0.760944s
+Buddy Activation: Session request returned http 500
+Buddy Activate: Enter state Failure
+```
+
+Two things changed since the last entry:
+
+1. **`Client is not supported` is gone.** The allowlist patch holds. The
+   `ActivationFindMyIdentity` failure is now the *sandbox* blocker (kr=0x35,
+   commit 8787ef2a) on `FindMyDeviceIdentityXPCService`'s AVP channel, not the
+   client gate. It is non-fatal: Setup logs it and advances to [21] anyway.
+2. **The blocker is now a server response, not a local gate.** `drmHandshake`
+   is reached, sent 35574 bytes, and answered 500 in 760 ms.
+
+### `drmHandshake` is not the only SEP-backed endpoint returning 500
+
+The same capture shows, from an unrelated process:
+
+```
+https://fpinit.itunes.apple.com/v1/signSapSetup -> 500
+AMSServerPayload={ "sign-sap-setup-buffer" = Error; }
+AMSMescal: Failed to mescal-sign data
+"Mescal Session Failure Context establishment failed during data exchange"
+```
+
+So three independent Apple endpoints reject this guest's SEP-backed identity:
+
+| endpoint | stage | result |
+|---|---|---|
+| `albert.apple.com/deviceservices/drmHandshake` | activation Tunnel1 | 500 |
+| `fpinit.itunes.apple.com/v1/signSapSetup` | FairPlay SAP / Mescal | 500 |
+| `humb.apple.com/humbug/vmbaa` | BAA attestation (sign-in) | 400 ECC |
+
+`vmbaa` was always the *latest* of the three. Activation cannot reach sign-in,
+so the 400 is downstream of a blocker that was never the nonce, the manifest or
+the allowlist.
+
+### Not yet established
+
+- Whether the 500 is **caused by** the forced-UIK patch. That patch rewrites the
+  key-type select in `create_baa_info` for *every* caller, and
+  `createTunnel1SessionInfoWithCompletionBlock:` is observed calling
+  `SecKeyCreateAttestation` on this path. Reverting it is the next experiment,
+  and it is the newest variable, so it goes first.
+- The 419-byte response body. It is inside TLS in `Setup`, which the
+  `AVPIdentityShim` is not loaded into, so it has not been read. `network.capture`
+  gives a pcap only and cannot decrypt it.
