@@ -824,3 +824,50 @@ Useful detail: `fw prepare` needs **both** `--iphone-source` and
 `--cloudos-source` when run non-interactively; cloudOS 24B115 is
 `~/.vphone/ipsws/b89f64746b914cd641d7d6906c21fbd3a1e932953d7e09ac-*.ipsw`.
 `--get-shsh` needs a prepared restore tree, which template-cloned machines lack.
+
+### There are TWO activation gates, not one
+
+The allowlist patch alone is not enough. `mobileactivationd` has a second,
+separate gate with its own list:
+
+| gate | list | VM/physical split | contains `FindMyDeviceIdentityXPCService` |
+|---|---|---|---|
+| `isSupportedDeviceIdentityClient` | 20 (virtual) / 147 (physical) | yes | physical only |
+| `isSupportedActivationLockClient` | 3: `findmydeviced`, `mobileactivation_unittest_runner`, `activateMacOS` | **no** | **no** |
+
+Activation calls `identityForPasscodeActivationUnlockWithContext:` - an
+*activation unlock* API - which goes through the second gate, so patching only
+the first still yields:
+
+```
+FindMyDeviceIdentityXPCService is not allowed to use this API.
+Error creating baa request : ...Code=-25
+```
+
+Second site (guest 27.2 binary, `_isSupportedActivationLockClient` at
+`0x100339d8c`):
+
+```asm
+0x100339de0  BL   _objc_msgSend$containsObject_
+0x100339de4  TBZ  W0, #0, <fail>      ; file offset 0x339de4, 36000280
+0x100339de8  MOV  X21, #0
+0x100339dec  MOV  W22, #1             ; success path
+```
+
+`scratchpad/patch_mad.sh` applies both, each located by a unique byte pattern
+(`80020036 150080d2 36008052` here; `1f000071 0811899a 000140f9` for the
+first), replacing the `TBZ` with `d503201f` (nop). 8 bytes changed in total.
+
+**Confirmed working:** after the second patch the
+`FindMyDeviceIdentityXPCService` rejection is gone; the only remaining
+`Client is not supported` entries name `accessoryd` asking for `mfi-baa4`
+certificates, which is unrelated background noise.
+
+Always patch from the pristine `mobileactivationd.prepatch`: re-running the
+patcher against an already-patched binary fails the pattern match.
+
+**Still open on the rebuilt machine:** the shim does not load there
+(`identity service not found`, `setGuestIdentity failed kr=0xe00002c0`,
+`VMHostBAASigning Error=-1`, `Error getting signature from host`), so no vmbaa
+POST is produced, and `standard272` with the same shim binary works. Minting a
+fresh host key for the new ECID did not change it. Root cause not yet found.
