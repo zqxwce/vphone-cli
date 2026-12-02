@@ -985,3 +985,53 @@ when `RKPropertiesSignature` verified and `RKCertification` did not.
 **So the OpenSEP seed patch, while a real fix to a real defect - every machine
 shipped the same SecurityNonce - is not the fix for this.** Recorded here so the
 hypothesis is not re-opened a third time.
+
+### Tested end to end: the genuine nonce does not change Apple's answer
+
+The `akd` activation request from `minimal272`, pulled off the guest with
+`vphone-launchpad-cli guest pull` and parsed offline, carries exactly what it
+should:
+
+```
+AppID            = com.apple.akd          scrtAttestation = 1
+ECID             = 17379327865090475350   (minimal272's own)
+snon             = 35214203e478e65352bb9f32891111f8680a67af   (the genuine one)
+RKProperties     20062 B   RKPropertiesSignature 72 B   RKCertification 1510 B
+```
+
+`openssl dgst -sha256 -verify` of `RKPropertiesSignature` over `RKProperties`
+with `RKCertificationPub`: **Verified OK**, as on `standard272`. Apple still
+answers `400` / `29:ECC signature verification failed: input data incorrect.`
+
+So the nonce is settled: a machine personalised against a real per-machine
+`snon` is rejected exactly as one carrying the `0xdeadbeef` constant was. Taken
+with the `accessoryd` request — which has no manifest and no `snon` at all and
+fails identically — the manifest and the nonce are both excluded.
+
+### The attestation's head is identical across machines
+
+`RKCertification` is `{INTEGER 2, {32 B, 65 B point, 16 B, 16 B, ~1360 B sealed}}`.
+The leading 32 bytes are **byte-for-byte identical** on two machines with
+different ECIDs, different `SEPStorage` and different security nonces:
+
+```
+FE02DECA90B4FD52DA1C016730A81DCB281F6C4DBB973E6B8438E6827530A177
+```
+
+Both run the same SEPOS on the same OpenSEP build, so this is most likely a
+firmware-derived identifier rather than a per-device value, and its being
+constant is then expected rather than another `0xdeadbeef`. Worth confirming
+before reading anything into it: a machine on a *different* iOS/SEPOS build
+should show a different value if that reading is right.
+
+### Where this leaves the investigation
+
+Everything in the request now verifies except the AEAD-sealed SEP attestation:
+
+| element | status |
+|---|---|
+| `RKProperties` + `RKPropertiesSignature` | verifies offline on both machines |
+| `VMHostIdentityCertificate` | genuine Apple `OU=BAA Certification` leaf |
+| `Image4Manifest` | Apple-signed RSA-4096; and absent entirely from a request that fails the same way |
+| `snon` | genuine per-machine, tested end to end — not the cause |
+| **`RKCertification`** | **the only unexplained ECC element** |
