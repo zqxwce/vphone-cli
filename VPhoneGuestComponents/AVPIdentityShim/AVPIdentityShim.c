@@ -288,6 +288,19 @@ CFDataRef AppleVirtualPlatformSendSubsystemMessageToHost(uint32_t subsystem, CFD
         return NULL;
     }
     log_plist("REQ", data);
+    // Keep each host round trip so the digest the host signs can be checked
+    // against SHA256(RKProperties) offline.
+    if (data) {
+        static int reqSeq = 0;
+        char path[128];
+        snprintf(path, sizeof path, "/private/var/tmp/avp_req_%d_%d.plist", getpid(), reqSeq++);
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            fwrite(CFDataGetBytePtr(data), 1, (size_t)CFDataGetLength(data), fp);
+            fclose(fp);
+            LOGF("host REQ saved to %s", path);
+        }
+    }
     uint32_t xmlLen = data ? (uint32_t)CFDataGetLength(data) : 0;
     uint8_t msg[20]; memset(msg, 0, sizeof msg);
     p32(msg + 0, subsystem); p64(msg + 4, 0); p64(msg + 12, xmlLen);
@@ -304,6 +317,17 @@ CFDataRef AppleVirtualPlatformSendSubsystemMessageToHost(uint32_t subsystem, CFD
     free(r);
     LOGF("subsystem %u reply %u bytes", subsystem, rb);
     log_plist("REPLY", out);
+    if (out) {
+        static int repSeq = 0;
+        char path[128];
+        snprintf(path, sizeof path, "/private/var/tmp/avp_reply_%d_%d.plist", getpid(), repSeq++);
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            fwrite(CFDataGetBytePtr(out), 1, (size_t)CFDataGetLength(out), fp);
+            fclose(fp);
+            LOGF("host REPLY saved to %s", path);
+        }
+    }
     return out;
 }
 
@@ -335,6 +359,13 @@ static void dump_req(NSURLRequest *req, const char *who) {
         LOGF("POST hdr %s: %s", k.UTF8String,
              [[req.allHTTPHeaderFields[k] description] UTF8String]);
     if (!body.length) { LOGF("POST body: (empty / stream)"); return; }
+    // Keep the exact bytes Apple rejects so RKPropertiesSignature can be
+    // verified offline against the host leaf certificate.
+    NSString *bpath = [NSString stringWithFormat:@"/private/var/tmp/vmbaa_body_%d.bin", getpid()];
+    if ([body writeToFile:bpath atomically:YES])
+        LOGF("POST body saved to %s (%ld bytes)", bpath.UTF8String, (long)body.length);
+    else
+        LOGF("POST body save FAILED");
     id pl = [NSPropertyListSerialization propertyListWithData:body options:0 format:NULL error:nil];
     if ([pl isKindOfClass:NSDictionary.class]) {
         for (id k in (NSDictionary *)pl) {

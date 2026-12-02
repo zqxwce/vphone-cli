@@ -626,3 +626,56 @@ verifies against a cached certificate, so serving `CopyStrongIdentityData` from
 the shim's shared cache cannot produce the `input data incorrect` failure.
 **Hypothesis eliminated** - alongside the stale `hostkey.bin`, the darwinOS
 variant bit, legacy UIK, and the OpenSEP research seed.
+
+### The payload is correct except for the SEP attestation (2026-12-02)
+
+With the shim dumping the exact POST body (`vmbaa_body_<pid>.bin`) and every
+host round trip (`avp_req_<pid>_<n>.plist` / `avp_reply_<pid>_<n>.plist` -
+pid-qualified, because the sequence counters are per-process and otherwise
+collide between `akd` and `mobileactivationd`), the 30038-byte body Apple
+rejects was verified offline.
+
+**`RKPropertiesSignature` is correct.** It verifies with OpenSSL over the exact
+`RKProperties` bytes as sent, using `RKCertificationPub` from inside
+`RKProperties`:
+
+```
+openssl dgst -sha256 -verify rkcertpub.pem \
+  -signature RKPropertiesSignature.bin RKProperties.bin
+Verified OK
+```
+
+and, as a control, fails against the host leaf certificate. So the earlier
+guess that the host signs `RKPropertiesSignature` was **wrong**: pid 201
+(`mobileactivationd`) only ever sends `CopyVMHostCertificateRequest` and
+receives `RKCertification` back; it never asks the host to sign anything. The
+32-byte-digest + `RKSignature` round trip seen earlier belongs to a different
+process (`akd`, for the AuthKit BAA header), not to this signature.
+
+**`VMHostIdentityCertificate` is genuine**: `OU=BAA Certification, O=Apple Inc.`,
+re-issued per refresh with a stable public key.
+
+**What is left is `RKCertification`** - the SEP attestation, 1512 bytes:
+
+```
+SEQUENCE
+  INTEGER 2
+  SEQUENCE
+    OCTET STRING 32    FE02DECA90B4FD52...      (nonce / digest)
+    OCTET STRING 65    04A684C478555068...      (P-256 point, NOT RKCertificationPub)
+    OCTET STRING 16    C93B98B0B3EEAD60...      (IV)
+    OCTET STRING 16    0EAB56B87085CECE...      (tag)
+    OCTET STRING 1360  8875731 ...              (sealed attestation payload)
+```
+
+The 16+16 byte pair and the sealed 1360-byte body are an AEAD-wrapped blob the
+guest's SEP produced via `SecKeyCreateAttestation`, so it cannot be verified
+locally - and it is the only ECC-bearing element in the request not accounted
+for. Everything else now verifies.
+
+**Conclusion.** `ECC signature verification failed: input data incorrect` is
+about the SEP attestation, not about how we assemble the request. The request
+construction is sound; the attestation is produced by a virtual SEP whose
+identity Apple never provisioned. That is consistent with every earlier
+elimination and puts the remaining gap squarely in SEP provisioning rather than
+anywhere in the host channel, the shim, or the activation client path.
