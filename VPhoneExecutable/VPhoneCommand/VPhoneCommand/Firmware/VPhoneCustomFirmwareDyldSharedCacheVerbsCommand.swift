@@ -104,6 +104,7 @@ enum VPhoneCustomFirmwareDyldSharedCacheVerbs {
             VPhoneCustomFirmwarePrepareIOS16SurfaceCommand.self,
             VPhoneCustomFirmwarePrepareIOS16FramebufferCommand.self,
             VPhoneCustomFirmwarePatchIOMFBForceKernCommand.self,
+            VPhoneCustomFirmwarePatchDeviceIdentityClientCommand.self,
             VPhoneCustomFirmwarePatchQuartzCoreUnrotatedFramebufferCommand.self,
             VPhoneCustomFirmwarePatchDyldSharedCacheMaxSlideCommand.self,
             VPhoneCustomFirmwarePatchLSDEmbeddedRegCommand.self,
@@ -844,6 +845,64 @@ struct VPhoneCustomFirmwarePatchMISTrustAuthCommand: ParsableCommand {
     func run() throws {
         var captured = DyldSharedCacheUndoLog()
         try DyldSharedCacheMISTrustAuthPatcher.patch(
+            chunksDirectory: chunksDirectory,
+            dryRun: dryRun,
+            captureUndo: undo.captures,
+            onUndo: { captured.merge($0) },
+            log: VPhoneCustomFirmwareDyldSharedCacheVerbs.stdout,
+        )
+        try undo.persist(captured, dryRun: dryRun)
+    }
+}
+
+// MARK: - patch-deviceidentity-client
+
+struct VPhoneCustomFirmwarePatchDeviceIdentityClientCommand: ParsableCommand {
+    static let configuration = CommandConfiguration(
+        commandName: "patch-deviceidentity-client",
+        abstract: "Let a VM's activation clients past DeviceIdentity's allowlist",
+        discussion: """
+        `mobileactivationd` keeps two lists of processes allowed to ask it for a
+        device identity and picks between them on `is_virtual_machine()`: a
+        20-entry virtual list and a 147-entry physical one. The virtual list is a
+        strict subset. `FindMyDeviceIdentityXPCService` is in the physical list
+        only, and Setup's activation calls it through
+        `identityForPasscodeActivationUnlockWithContext:`, so on a VM that call is
+        refused and the BAA request is never built — activation never reaches
+        `humb.apple.com/humbug/vmbaa` and the guest stops at "Unable to Activate".
+
+        The check exists twice: `mobileactivationd` carries a copy and so does
+        `DeviceIdentity` in this cache. The cache copy is the one that fires,
+        because it runs in the calling process before any XPC reaches the daemon,
+        which is why patching only the daemon changes nothing. This rewrites the
+        select so the physical list is taken unconditionally; a process in
+        neither list is still refused.
+
+        The site is matched on decoded operands, never on operand text, and must
+        be unique. The `ldr x0` tail is what keeps it off the `VMBAA_URL` /
+        `BAA_URL` selects, which end in `ldr x2` — patching one of those would
+        silently send the activation request to the wrong endpoint. The page is
+        re-attested afterwards.
+
+        Self-gating: a cache without the gate is reported and exits 0, and a
+        cache already carrying `mov x<d>, x<m>` is a no-op.
+        """,
+    )
+
+    @Argument(
+        help: "The guest's /System/Library/Caches/com.apple.dyld directory",
+        transform: URL.init(fileURLWithPath:),
+    )
+    var chunksDirectory: URL
+
+    @Flag(name: .customLong("dry-run"), help: "Report the site and write nothing")
+    var dryRun = false
+
+    @OptionGroup var undo: DyldSharedCacheUndoOptions
+
+    func run() throws {
+        var captured = DyldSharedCacheUndoLog()
+        try DyldSharedCacheDeviceIdentityClientPatcher.patch(
             chunksDirectory: chunksDirectory,
             dryRun: dryRun,
             captureUndo: undo.captures,

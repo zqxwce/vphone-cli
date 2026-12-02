@@ -58,9 +58,9 @@
 //      materialises the second list, and a `bl` must sit within a short window
 //      ahead of them — the `is_virtual_machine` call.
 //
-// The `ldr x0` tail is what keeps this off the other `is_virtual_machine` + `csel`
-// sequences in the same binaries: those select `VMBAA_URL` against `BAA_URL` and
-// end in `ldr x2, [x8]`. Patching one of those would silently send the activation
+// The load destination is what keeps this off the other `is_virtual_machine` +
+// `csel` sequences in the same binaries: those select `VMBAA_URL` against
+// `BAA_URL` and load into `x2`, the msgSend argument register. Patching one of those would silently send the activation
 // request to the wrong endpoint. The match must be unique; two candidates stop the
 // install rather than guessing which is the gate.
 //
@@ -325,11 +325,21 @@ public enum DyldSharedCacheDeviceIdentityClientPatcher {
                       let firstSource = registerNumber(cselOperands[1].reg.name),
                       let secondSource = registerNumber(cselOperands[2].reg.name),
                       destination == firstSource, destination != secondSource,
-                      // `ldr x0, [x<d>]` — the list pointer is loaded for the
-                      // containsObject: call. The URL selects load into x2.
+                      // `ldr x<0 or d>, [x<d>]` — the selected list pointer is
+                      // dereferenced, either into x0 or kept in the register it
+                      // was selected into. 27.0.1 loads into x0, 27.2 into x8.
+                      //
+                      // The `VMBAA_URL` / `BAA_URL` selects in the same binaries
+                      // look identical up to here and then load into **x2**, the
+                      // msgSend argument register, on their way to
+                      // `URLWithString:`. Requiring x0 or the select's own
+                      // destination is what keeps this patch off them: writing
+                      // one of those would silently send the activation request
+                      // to the wrong endpoint.
                       ldrOperands.count == 2,
                       ldrOperands[0].type == .register,
-                      registerNumber(ldrOperands[0].reg.name) == 0,
+                      let loadDestination = registerNumber(ldrOperands[0].reg.name),
+                      loadDestination == 0 || loadDestination == destination,
                       ldrOperands[1].type == .memory,
                       registerNumber(ldrOperands[1].mem.base.name) == destination
                 else { continue }
