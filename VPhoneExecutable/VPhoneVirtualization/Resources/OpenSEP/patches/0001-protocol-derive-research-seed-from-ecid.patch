@@ -1,0 +1,67 @@
+From 14168b1945cd3c1cec6af4592bd464c761b2c677 Mon Sep 17 00:00:00 2001
+From: vphone <noreply@example.com>
+Date: Wed, 2 Dec 2026 21:49:35 +0200
+Subject: [PATCH] protocol: derive the research seed from the machine ECID
+
+sep_initialize_research_seed filled the 20-byte research seed with a fixed
+0xdeadbeef pattern, so every machine built on this ROM carried an identical
+security nonce. The seed is the value an Image4 manifest is personalised
+against (sep_shared_image_policy compares it to the manifest's 20-byte
+expected value), and it surfaces in the manifest's snon property, so a shared
+constant is visible outside the SEP.
+
+Derive it from this machine's ECID and chip id with SHA-256 instead. It stays
+stable for a given machine, which personalisation requires, while differing
+between machines.
+
+Note this changes the nonce a machine reports, so an image personalised
+against the old constant no longer satisfies the policy check and the machine
+must be restored again.
+---
+ src/protocol/protocol.c | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/src/protocol/protocol.c b/src/protocol/protocol.c
+index b2e5d3d..cc55faa 100644
+--- a/src/protocol/protocol.c
++++ b/src/protocol/protocol.c
+@@ -1,6 +1,8 @@
+ #include "open_secure_rom/mailbox.h"
+ #include "open_secure_rom/protocol.h"
+ #include "open_secure_rom/runtime.h"
++#include "open_secure_rom/platform.h"
++#include "open_secure_rom/crypto_digest.h"
+ 
+ static sep_optional_research_seed_t research_seed;
+ static sep_u64 research_value64;
+@@ -34,7 +36,26 @@ sep_bool sep_initialize_research_seed(void) {
+     if (sep_research_seed_is_initialized()) {
+         sep_fatal_wait_loop();
+     }
+-    sep_fill_research_seed_pattern(research_seed.bytes, sizeof(research_seed.bytes));
++    /*
++     * Derive the research seed from this machine's ECID rather than filling it
++     * with the fixed 0xdeadbeef pattern.  The seed is the 20-byte security
++     * nonce an Image4 manifest is personalised against (see
++     * sep_shared_image_policy), so it must stay stable for a given machine,
++     * but a constant shared by every machine is not a nonce at all and leaks
++     * straight into the manifest's `snon` property.
++     */
++    sep_u8 material[12];
++    const sep_u64 ecid = sep_platform_read_ecid();
++    const sep_u32 chip_id = sep_platform_get_chip_id();
++    for (sep_size_t index = 0; index < 8; ++index) {
++        material[index] = (sep_u8)(ecid >> (8 * index));
++    }
++    for (sep_size_t index = 0; index < 4; ++index) {
++        material[8 + index] = (sep_u8)(chip_id >> (8 * index));
++    }
++    sep_u8 digest[32];
++    sep_ccdigest(sep_ccsha256_di(), sizeof(material), material, digest);
++    sep_memmove(research_seed.bytes, digest, sizeof(research_seed.bytes));
+     research_seed.present = 1;
+     if (!sep_research_seed_is_initialized()) {
+         sep_fatal_wait_loop();
+-- 
+2.56.0
+
