@@ -1278,3 +1278,107 @@ What remains available without probing Apple:
   fact inconsistent. Note that iOS ships one build per release across the
   iPhone line, so `iPhone17,3` + `24B119` is most likely a legitimate pair and
   this candidate is weak.
+
+## The vmbaa 400 is not reachable: BAA fails locally (2026-12-03)
+
+Going back to the `vmbaa` path on a hacktivated guest shows that the 400 is
+**not** the current blocker. No HTTPS request to `humb.apple.com` is made at
+all, because the BAA request cannot be built in the first place.
+
+### Getting to sign-in again
+
+All three machines had stopped being hacktivated. `fw patches` says why:
+
+```
+Off: system-apps-cfw-signin_sheets,
+     system-mobileactivationd-boot-should_hactivate,
+     system-preferences-cfw-followup_groups
+```
+
+`system-mobileactivationd-boot-should_hactivate` was off, so the guests
+attempted real activation and died on the `drmHandshake` 500. They had also
+each taken an OTA to 27.2 ("Software Update Complete"), which reverted guest
+patches while leaving the receipt claiming them applied — `fw patches` listed
+`dyld-cfw-text_recognition_ane`, `system-campo-cfw-entitlements` and
+`system-springboard-cfw-fold_display` as on-but-not-delivered, and
+`should_hactivate` as "still applied" when it was not.
+
+Re-enabling it (`fw set-patches` keeps `--block`/`--allow` as **complete**
+lists, so the other two overrides must be repeated) and running
+`sudo vphone-cli cfw update-environment <vm>` with the machine off restores
+hacktivation. The guest then boots to the home screen, and
+`apps.launch com.apple.Preferences` → Apple Account → **Sign in Manually**
+reaches the sign-in sheet. With `system-apps-cfw-signin_sheets` off, the
+sheets are present.
+
+**`setup.skip --force` is not enough on its own**: it clears Setup Assistant,
+but the post-OTA flow re-asserts the activation controller, and SpringBoard
+refuses `apps.launch` while that gate is up.
+
+### What akd actually does
+
+```
+Preferences: authkit/fetch-attestation-data-async
+akd: BEGIN [133]: SignAndAttestation
+akd:   BEGIN [134]: BAASigning
+akd:     BEGIN [135]: VMHostBAASigning
+akd: [avpshim] REQ: Command = "CreateVMHostKeyAttestationRequest"
+akd: [avpshim] REQ: HostProcessName = "akd"
+akd: [avpshim] REQ: Value   = <data 32 bytes>
+akd: [avpshim] REQ: Options = { BIKData = <data 2782 bytes> }
+akd: Error ... "Failed to create BAA info."
+       -> "Failed to copy VM host certificate."
+         -> "Failed to receive response."
+           -> "Failed to send message to host."
+akd: Error getting certs from DeviceIdentity: (same)
+akd: Anisette succeeded, but BAA failed. This is not expected. Not blocking
+akd: END [135] 0.018748s: VMHostBAASigning  Error=...
+```
+
+Three things matter here:
+
+1. **No `vmbaa` POST is attempted.** The failure is local and takes 18 ms. The
+   shim's `vmbaa_body_*.bin` / `vmbaa_resp_*.bin` never appear. The 400 that
+   this document has been chasing came from an earlier configuration and is
+   downstream of a blocker that is still in the way.
+2. **BAA is not what blocks sign-in.** akd says so outright: *"Anisette
+   succeeded, but BAA failed … Not blocking for error."* Anisette works.
+3. The failing call is `CopyVMHostCertificateRequest` on the guest→host AVP
+   channel, reached through `DeviceIdentity` → `AVPIdentityShim`.
+
+### A real defect: the host key cache is global, the host key is per machine
+
+`VPhoneVirtualMachine.probeHostKeyProvisioning(ecid:)` minted into a single
+shared path, `/tmp/vphone-hostkey-own.bin`, and reused whatever it found:
+
+```
+[hostkey] minting for chipID=0xFE01 ecid=0xf12fc69d19c40556   <- minimal272
+[hostkey] GuestHasHostKey = false
+[hostkey] reusing persisted host key (324 bytes), not minting <- standard272!
+```
+
+A host key is bound to one ECID (`initWithMaxDataSize:chipID:ecid:error:`), so
+`standard272` (`0000FE01-C222C005F4AC917C`, ecid `c222c005f4ac917c`) was handed
+the key minted for `minimal272`. The guest's own
+`/AppleInternal/Library/Frameworks/AppleVirtualPlatform.framework/hostkey.bin`
+was a third, older blob — host and guest hashes differed
+(`2f29454c…` vs `90c5d768…`). **Fixed**: the cache is now keyed by ECID.
+
+**Fixing the mismatch did not fix the channel.** Deleting the cache, letting
+the host mint for the right ECID, installing that exact blob at the guest's
+`hostkey.bin` (via host mount; `guest push` cannot write the read-only System
+volume) and rebooting leaves the result unchanged — still "Failed to send
+message to host", still `GuestHasHostKey = false` on the host. So the mismatch
+was real and worth fixing, but it is not the cause.
+
+Note `AVPSHIM_HOSTKEY` overrides the shim's path, but `launchd.setenv` only
+reaches newly spawned processes and akd does not restart on respring, so the
+override needs akd restarted to take effect.
+
+### Where this leaves it
+
+The question is no longer "why does Apple reject our attestation". It is **why
+the guest cannot reach the host on the AVP identity channel for
+`CopyVMHostCertificateRequest`**, when `setGuestIdentity` on the same channel
+succeeds from the same process. That is a local, inspectable problem on both
+ends, and it blocks BAA before any network request exists.

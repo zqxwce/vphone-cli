@@ -707,8 +707,12 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
             return
         }
         // Minting rotates the host key, which invalidates a hostkey.bin already
-        // shipped in the guest. Reuse a persisted blob when one exists.
-        let persisted = URL(fileURLWithPath: "/tmp/vphone-hostkey-own.bin")
+        // shipped in the guest. Reuse a persisted blob when one exists — but a
+        // host key is bound to one ECID, so the cache is per machine. A single
+        // shared path hands machine B the key minted for machine A, and the
+        // guest's hostkey.bin then never matches.
+        let ecidTag = String(format: "%016llx", ecid)
+        let persisted = URL(fileURLWithPath: "/tmp/vphone-hostkey-own-\(ecidTag).bin")
         if let existing = try? Data(contentsOf: persisted), !existing.isEmpty {
             hkLog("reusing persisted host key (\(existing.count) bytes), not minting")
             return
@@ -717,7 +721,7 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
         let data = unsafeBitCast(cs, to: CreateFn.self)(&err)
         if let d = data?.takeRetainedValue() {
             hkLog("created \(CFDataGetLength(d)) bytes")
-            try? (d as Data).write(to: URL(fileURLWithPath: "/tmp/vphone-hostkey-created.bin"))
+            try? (d as Data).write(to: URL(fileURLWithPath: "/tmp/vphone-hostkey-created-\(ecidTag).bin"))
             let blob = d as NSData
             for name in ["AppleVirtualPlatformHostKeyData", "AppleVirtualPlatformHostKey"] {
                 guard let cls = NSClassFromString(name) as? NSObject.Type else {
@@ -753,8 +757,8 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
                         Self.dumpKeychain()
                         if let r = rep as? NSData {
                             hkLog("dataRepresentation = \(r.length) bytes")
-                            try? (r as Data).write(to: URL(fileURLWithPath: "/tmp/vphone-hostkeydata.bin"))
-                            hkLog("wrote /tmp/vphone-hostkeydata.bin")
+                            try? (r as Data).write(to: URL(fileURLWithPath: "/tmp/vphone-hostkeydata-\(ecidTag).bin"))
+                            hkLog("wrote /tmp/vphone-hostkeydata-\(ecidTag).bin")
                         }
                         else { hkLog("dataRepresentation -> nil") }
                     }
@@ -780,7 +784,7 @@ class VPhoneVirtualMachine: NSObject, VZVirtualMachineDelegate {
                    let rep = inst.perform(NSSelectorFromString("dataRepresentationWithError:"), with: nil)?
                        .takeUnretainedValue() as? NSData {
                     hkLog("HostKey.dataRepresentationWithError: = \(rep.length) bytes")
-                    try? (rep as Data).write(to: URL(fileURLWithPath: "/tmp/vphone-hostkey-own.bin"))
+                    try? (rep as Data).write(to: persisted)
                 }
                 }
             }
