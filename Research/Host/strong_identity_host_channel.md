@@ -2948,3 +2948,63 @@ not.
 **Standing rule: never read an absence as a result without confirming the call
 succeeded and the trigger fired.** Both checks are one line each and both were
 skipped.
+
+## Artifact 1: the 503 rate and the byte counts (2026-12-03)
+
+`repro274`, fourth fresh build, captured across `setup.skip` with the capture
+started first. Capture validated before reading: `ok: true`, `count: 656`,
+`truncated: false`, 212 KB, `setup_done` confirmed `false` -> `true`.
+
+```
+Start provisioning response code: 200      x1   (no 503 lines at all)
+ADIProvisioningStart succeeded
+ADIProvisioningEnd succeeded                    <- the line the second host never gets
+adi.pb present
+```
+
+| | second host | `repro274` |
+| --- | --- | --- |
+| start calls | **19** in 58 s | **1** |
+| `503` responses | **12 (63%)** | **0** |
+| `ADIProvisioningEnd` | `-43004`, every time | **succeeded** |
+| blobs produced | 0 | 1 |
+
+### The byte counts are the same
+
+| call | second host | `repro274` |
+| --- | --- | --- |
+| start `200` | req 849/836, resp **1414** | req 851, resp **1414** |
+| finish `200` | req 1264/1251, resp **1593** | req 1266, resp **1593** |
+
+**The response sizes are identical.** Request sizes differ by 2 bytes, which is
+field-length noise. So the server hands both hosts a 1593-byte answer to
+`finishMachineProvisioning`; `adid` installs it here and refuses it there.
+
+Identical *size* is not identical *content* — this payload is crypto material
+and a refusal may well be the same length as a grant. The sizes do not
+discriminate, and should not be read as "the same payload".
+
+### What the 503 rate does and does not support
+
+The second host set the fork: a rate near zero here means Apple answers their
+connection differently. It is zero — but **0 of 1 is weak evidence against a
+63% rate on its own** (if the true rate were 63%, a single clean call happens
+37% of the time). That caveat is theirs to weigh and is stated rather than
+buried.
+
+**The stronger signal is the attempt count, not the rate.** This host made
+**one** start call because the first one succeeded. The second host made
+**19 in 58 seconds** because none did. A retry burst is itself the symptom;
+a machine that provisions first try never generates one. Three of three fresh
+builds here provisioned within ~10 seconds of Setup completing, against zero of
+three there.
+
+### Where this leaves the two candidate causes
+
+- **Apple treats the two egresses differently** — fits the 503 rate, the retry
+  burst, and the per-host split across six machines.
+- **`adid` on the second host rejects a payload this host accepts** — still
+  live, because identical sizes do not establish identical content, and the
+  rejection there is deterministic across 3 machines and 7 attempts.
+
+The USB-tethered phone separates them and nothing measured so far does.
