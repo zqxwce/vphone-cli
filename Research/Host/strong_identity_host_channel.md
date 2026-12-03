@@ -2667,3 +2667,66 @@ which keeps the ProvisioningEnd-seals-against-device-keys intuition testable
 even though the SEP nonce hypothesis died.
 
 Artifacts on the second host: `~/vphone-adi-captures/adid-analysis/`.
+
+## ADI provisioning WORKS: a fresh guest built today provisioned in 10 seconds (2026-12-03)
+
+`repro272`, built from scratch on this host today, **provisioned successfully on
+its first boot.** The temporal reading this document has been circling all day
+is dead.
+
+### The machine
+
+Built `--no-template`, `--preset standard`, cloudOS **24B115** passed explicitly
+(the catalog would otherwise have pinned 26.4), with
+`system-apps-cfw-signin_sheets` and `system-preferences-cfw-followup_groups`
+blocked **before** `cfw install` so the selection took effect directly.
+
+Verified identical to both `standard272` and the failing `ios272`:
+
+| | value |
+| --- | --- |
+| cloudOS / iOS | 24B115 / 24B119 |
+| device / variant | `iPhone99,11` / `jb` |
+| ticket `snon` | `efbeadde` x5 — filler, both copies |
+| `OpenSEP.bin` sha256 | `92690b9c…b08b12` — stock bundle ROM |
+| `PatchSelection.plist` | byte-identical to `standard272` |
+| `libprefsfix.dylib` | absent from the guest (patch confirmed landed) |
+
+### The result
+
+```
+container  /private/var/containers/Data/System/F0B3C8F5-…/Library  2026-12-03T12:51:28Z
+adi.pb     458 bytes                                               2026-12-03T12:51:38Z
+```
+
+**Ten seconds.** No `AKAnisetteError`, no `ADIProvisioning` failure, nothing in
+the syslog. The same signature as `minimal272`'s 2 December provisioning (16
+seconds after container creation).
+
+### What this settles, and what it costs this document
+
+1. **Apple's provisioning service is not broken.** A never-provisioned guest
+   minted a blob today. The project owner's premise — that nothing changed on
+   Apple's side — was correct, and the temporal reading advanced here was
+   wrong.
+2. **The failure is host-local to the second Mac.** `repro272` and `ios272` are
+   now matched on preset, patches, iOS, cloudOS, device, SEP ROM hash and
+   `snon`, and differ only in which machine they run on. Every configuration
+   hypothesis was correctly refuted; the answer was never in the configuration.
+3. **The `adi.pb` deletion really did break `minimal272`.** On *this host*, on
+   *this day*, a fresh container provisions and `minimal272`'s emptied one still
+   fails. The retraction of that retraction was wrong: `-8025` appearing on
+   never-provisioned containers shows it is not a *sufficient* corruption
+   signal, not that the deletion was harmless. **Do not delete `adi.pb`.**
+4. **The `200` -> `-43004` is host-local too**, which makes it far more
+   tractable: the second host's `adid` rejects a payload this host's `adid`
+   accepts, on identical binaries.
+
+### What to do next, on the second host only
+
+The network arm is no longer a tie-breaker between "Apple" and "egress" — Apple
+is excluded, so it is a direct test of the remaining hypothesis. Run the
+provisioning attempt there over a different egress. If it succeeds on a hotspot,
+the egress is the whole story.
+
+The `adid` RE is **not** justified: the binary demonstrably works here.
