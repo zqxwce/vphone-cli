@@ -1842,3 +1842,151 @@ iPhone. Distinguishing "this SEP's key material is not Apple-provisioned" from
 "the server cross-checks attested facts against a manifest that describes a
 different product" still needs a reference capture from real hardware, which
 this machine cannot produce.
+
+## Attestations on demand, and what the SEP actually attests (2026-12-03)
+
+The previous section ended needing "a reference capture from real hardware".
+The Mac is real hardware whose own BAA works, so the first attempt was to make
+it produce an attestation. **That route is closed on this host.**
+`SecKeyCopyAttestationKey` and `SecKeyCopySystemKey` are both present in
+macOS's Security.framework and both return `CryptoTokenKit error -6`
+(ObjectNotFound) for every key type, and the entitlement that would open them
+cannot be carried: `csrutil` reports SIP on except Apple Internal and Debugging
+Restrictions, with no `boot-args`, so amfid will not honour
+`com.apple.keystore.sik.access` on an ad hoc signed binary. Creating a Secure
+Enclave key with `SecKeyCreateRandomKey` does work, so the Mac's SEP is
+reachable — just not its attestation keys.
+
+### A probe that mints attestations inside the guest
+
+Inside the guest the same two APIs also return CTK `-6`, but DeviceIdentity's
+own `security_copy_system_key` does not go through CryptoTokenKit. It is
+unexported, so the probe reaches it by offset from an exported neighbour in the
+same image, with a self-check that refuses to run on a different build:
+
+```
+_DeviceIdentityCopyAttestationDictionary   0x22E711AD8   exported anchor
+_DeviceIdentityUCRTAttestationSupported    0x22E711AD4   anchor - 0x4   (check)
+_security_copy_system_key                  0x22E71D8BC   anchor + 0xBDE4
+```
+
+`dlopen` DeviceIdentity first (it is not in the probe's image list, so
+`dlsym(RTLD_DEFAULT, …)` finds nothing otherwise), then strip and re-sign the
+anchor for arm64e pointer authentication:
+
+```c
+uintptr_t raw = (uintptr_t)ptrauth_strip(anchor, ptrauth_key_function_pointer);
+void *f = ptrauth_sign_unauthenticated((void *)(raw + delta),
+                                       ptrauth_key_function_pointer, 0);
+```
+
+The computed `UCRTAttestationSupported` address matched `dlsym`'s exactly on
+both machines, and the addresses come back unslid.
+
+Entitlements matter more than the symbol work. With a hand-written set
+(`com.apple.keystore.sik.access` and friends) every key type still failed with
+DeviceIdentity's own "Failed to copy system key (N)". Signing with
+**mobileactivationd's full entitlement set** (`mad.ent` minus
+`seatbelt-profiles`, plus `platform-application` and
+`com.apple.private.security.no-container`) makes all of them work — the
+decisive one is almost certainly `com.apple.security.attestation.access`:
+
+```
+type 0 sik         : ATTESTED 1510 bytes
+type 1 gid         : ATTESTED 1357 bytes
+type 2 uik         : ATTESTED 1478 bytes
+type 3 uik_pending : ATTESTED 1479 bytes
+type 4 dak         : no key (Failed to copy system key (4).)
+```
+
+Source and binary: `attprobe/attprobe2.m` in the session scratchpad; run with
+`proc.run` via `script.eval`. **This replaces driving the sign-in sheet.** An
+attestation now costs one RPC instead of a boot, an unlock and a UI walk.
+
+### The recipient key id is a global constant
+
+Running the probe on `standard272` (ECID `c222c005f4ac917c`) and `minimal272`
+(ECID `f12fc69d19c40556`) — different machines, different ECIDs, separate
+`SEPStorage` — gives byte-identical recipient ids in every sealed blob:
+
+```
+att_sik          FE02DECA90B4FD52DA1C016730A81DCB281F6C4DBB973E6B8438E6827530A177
+att_uik          FE02DECA90B4FD52DA1C016730A81DCB281F6C4DBB973E6B8438E6827530A177
+att_uik_pending  FE02DECA90B4FD52DA1C016730A81DCB281F6C4DBB973E6B8438E6827530A177
+```
+
+So `FE02DECA…` is **not device-derived**. It is a fixed recipient key
+identifier, which is why the same value appears in `RKCertification` and in
+activation's `scrt-part1` and `scrt-part2`.
+
+### The GID attestation is plaintext
+
+SIK, UIK and UIK-pending are version 2 — the ECIES envelope. **GID is version
+1 and is not sealed**, so it shows what the SEP actually attests:
+
+```
+SEQUENCE {
+  INTEGER 1
+  SEQUENCE {                         -- the attested key record
+    [2]  "fe01-c222c005f4ac917c-d-0" -- chip id and ECID, as a string
+    [3]  ACL: okd / oa / osgn / odel / ock, each TRUE
+    [4]  0x0A      [6] 0x04      [7] 0x00
+    [8]  "illb" + 48 bytes           -- LLB measurement
+    [9]  52 zero bytes               -- second measurement slot, empty
+    [11] 189 bytes, two 0x5B records -- wrapped key material
+    [13] 32 bytes                    -- digest
+    [18] 0x90                        -- BoardId
+    [19] 16 bytes                    -- per machine
+  }
+  SEQUENCE {                         -- the signer block
+    INTEGER 2
+    ecdsa-with-SHA384
+    BIT STRING (103-byte DER ECDSA signature)
+    SubjectPublicKeyInfo: id-ecPublicKey, secp384r1, 97-byte point
+    [0]  "ssca" + 0xD8780000
+    [2]  "sepi" + 48 bytes           -- SEP firmware measurement
+    [3]  0000FE01 0000000000000000 C222C005F4AC917C
+    [6]  "illb" + 48 bytes
+    …
+  }
+}
+```
+
+The device identity is correct on both machines — `fe01-f12fc69d19c40556-d-0`
+on `minimal272` matches its UDID `0000FE01-F12FC69D19C40556`.
+
+**The signer is ECDSA over secp384r1.** `SIKPub` in `RKProperties` is a
+97-byte P-384 point. Same curve, same size — so this inner ECDSA-SHA384 is the
+strongest candidate yet for the "ECC signature" Apple reports failing.
+
+Comparing the two machines field by field: `sepi` is identical, `illb` differs,
+the 189-byte `[11]` differs, `[13]` is identical, and `[19]` differs. That
+pattern fits the patch set exactly — the SEP firmware is not patched, while LLB
+carries six patches including `llb-cfw-serial_label`, which is per machine.
+
+### What did *not* check out
+
+Two attractive conclusions were tested and both failed, so neither is claimed:
+
+1. **"The attested boot measurement contradicts the ticket."** The ticket's
+   `illb1w` DGST is exactly SHA-384 of the whole `LLB.vresearch101.RELEASE.im4p`
+   file (`3a05d330…`, verified), and the attested `illb` is `707ccc7d…` — but
+   the attested value matches neither the pristine im4p, nor its payload, nor
+   `minimal272`'s patched-tree LLB (`376e0492…`). The attested `sepi` likewise
+   matches neither `sep-firmware.vresearch101.RELEASE.im4p` (`81d11ab6…`), its
+   extracted payload (`6e970195…`), nor `OpenSEP.bin` (`9523a3fc…`). The
+   measurement domain is therefore *not* a plain file hash, and no
+   contradiction with the manifest is established.
+
+2. **"The GID signature verifies locally."** Rebuilding a standard P-384 SPKI
+   around the embedded point (the blob wraps the curve OID in `cont [0]`, which
+   OpenSSL rejects) and trying eight plausible spans × three hashes produced no
+   valid combination. The canonicalisation of the signed bytes is unresolved.
+
+### Standing
+
+The tooling question is answered — attestations are now cheap, repeatable and
+comparable across machines. The substantive question is narrowed but open: the
+candidate ECC signature is the inner ECDSA-SHA384 under a P-384 key matching
+`SIKPub`'s shape, and the next step is recovering what bytes it covers, which
+the plaintext GID blob makes tractable in a way the sealed SIK blob never was.
