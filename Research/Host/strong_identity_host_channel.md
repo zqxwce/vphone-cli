@@ -3008,3 +3008,66 @@ three there.
   rejection there is deterministic across 3 machines and 7 attempts.
 
 The USB-tethered phone separates them and nothing measured so far does.
+
+## It is a regression in this repository, narrowed to three commits (2026-12-03)
+
+Not Apple, not the egress, not the guest config. **Our own code.** The second
+host's bundle contains identity commits that both working bundles predate.
+
+### How it surfaced
+
+The bundle ids are per-build content hashes, not commits, so differing ids
+proved nothing. The owner pointed out that a build from a dirty tree would be
+indistinguishable from one built from a commit. Rebuilding from the committed
+tree and comparing signature-stripped binaries against the installed bundle:
+
+| file | fresh build vs `f191cd18` |
+| --- | --- |
+| `vphoned` | **identical** |
+| `libsigninfix.dylib` | **identical** |
+| `libprefsfix.dylib` | **identical** |
+| `vphone-vm` | **differs, +17,512 bytes** |
+
+Guest resources reproduce exactly; `vphone-vm` — the host side of the identity
+channel — does not. `f191cd18` was installed `2026-12-02T16:06:01Z`
+(`18:06 +0200`), which places it before five identity commits.
+
+### The intersection
+
+| bundle | provisioning | `65216f3f` | `7541934c` | `98d0ff82` | `62444719` | `1da80a6a` |
+| --- | --- | --- | --- | --- | --- | --- |
+| `f191cd18` (3 machines here) | **works 3/3** | no | no | no | no | no |
+| `4bbd8aee` (`standard272`) | **works** | yes | yes | no | no | no |
+| `aee2565f` (second host) | **fails 0/4** | yes | yes | yes | yes | yes |
+
+`4bbd8aee` installed `17:02:47Z` (`19:02 +0200`), after `7541934c` (18:41) and
+before `98d0ff82` (19:20).
+
+**`65216f3f` and `7541934c` are exonerated** — present in a working bundle. The
+suspects are exactly three:
+
+```
+98d0ff82  Drive real VM activation through the guest shim
+62444719  opensep: Derive the research seed from the machine ECID
+1da80a6a  host: Key the host-key cache by ECID; record that BAA fails locally
+```
+
+`62444719` is the standout: deriving the SEP research seed from the machine ECID
+changes SEP-backed identity material per machine, which is precisely what
+`ADIProvisioningEnd` would seal a provisioning payload against. `1da80a6a`
+re-keys the host-key cache by ECID in the same area.
+
+### Why this fits everything the other theories fit badly
+
+- **Apple is unchanged** — the owner's premise throughout, now supported.
+- **The failure is deterministic** (23/23 at an identical step) because it is a
+  code path, not a network.
+- **It is host-invariant** because every machine on a host runs that host's
+  bundle, which is why identity, freshness, SIP state, cloudOS, SEP nonce and
+  patches all tested clean.
+- **The 503s are a retry burst**, a symptom of the failure rather than its cause.
+
+### Test
+
+Bisect the three on the second host, or simply build at `7541934c` and confirm
+provisioning returns. The tether is no longer needed.
