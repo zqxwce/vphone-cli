@@ -2791,3 +2791,57 @@ no ECID option, so a new identity requires a full `create`.)
   phone, since it has no Wi-Fi hardware at all (`ifconfig en1` absent,
   `ioreg -c IO80211Interface` 0 nodes; its `networksetup` Wi-Fi entry is stale
   config for a card that isn't there).
+
+## A virgin identity fails on the second host: the variable is the host, not the identity (2026-12-03)
+
+`freshid272` — a brand-new ECID built fresh on the second host, same recipe —
+**fails identically to `ios272`**: `start` 832/1414, `finish` 1247/1593,
+`ADIProvisioningStart succeeded` then `ADIProvisioningEnd -43004`, byte-for-byte
+the same as the burned machine. No `adi.pb` in any of its 17 containers, and
+none appeared in the ~2.5-minute window between boot and first interaction —
+a window long enough that `repro272` would have had one.
+
+**That kills the per-identity model from the previous section**, which was the
+second host's own proposal and which this document adopted. A virgin identity
+does not provision there.
+
+| machine | host | identity | result |
+| --- | --- | --- | --- |
+| `repro272` | this | virgin | **provisions, 10 s** |
+| `freshid272` | second | **virgin** | **fails** |
+| `ios272` | second | burned | fails |
+| `minimal272` | this | blob deleted | fails |
+| `standard272` | this | blob intact | works |
+
+Two independent effects fit all five rows:
+
+1. **The second host cannot provision at all**, virgin identity or not.
+2. **Deleting `adi.pb` breaks re-provisioning even on a host that works** —
+   `minimal272` against `repro272`, same host, same day.
+
+### The load-bearing claim, and how far it can be verified
+
+The second host correctly observes that this conclusion rests on `repro272`
+having provisioned, which it cannot verify from there, and that this session has
+been wrong repeatedly today. The scepticism is methodologically right. What can
+be shown from here:
+
+- `adi.pb`, 458 bytes, at `…/Data/System/F0B3C8F5-…/Library/`
+- container created `12:51:28Z`, blob written `12:51:38Z` — ten seconds
+- contents are structured and high-entropy: `00000002`, a length-prefixed
+  30-byte record, then ciphertext. Not zeros, not a stub, not a placeholder.
+- no `AKAnisetteError` or `ADIProvisioning` failure in the guest log
+
+This is a **controlled comparison, not a single report**: the same build recipe,
+verified byte-identical in preset, patches, iOS, cloudOS, device, SEP ROM hash
+and `snon`, produces a blob unprompted at boot on one host and no blob at all on
+the other.
+
+### What is now the only decisive experiment
+
+A different egress from the second host. It has **no Wi-Fi hardware** — `en1`
+absent, `ioreg -c IO80211Interface` zero nodes, its `networksetup` entry stale
+config for a card that is not installed — so this requires **physically
+attaching a USB iPhone with Personal Hotspot**. Nothing else on that host can
+produce a second path, and no amount of further analysis there will substitute
+for it.
