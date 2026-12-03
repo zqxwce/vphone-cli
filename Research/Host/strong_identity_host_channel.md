@@ -2845,3 +2845,63 @@ config for a card that is not installed — so this requires **physically
 attaching a USB iPhone with Personal Hotspot**. Nothing else on that host can
 produce a second path, and no amount of further analysis there will substitute
 for it.
+
+## Replicated: a second fresh build provisioned in 9 seconds (2026-12-03)
+
+`repro273`, built independently of `repro272` on this host, **provisioned**:
+
+```
+container  …/Data/System/C2A64C8C-…/Library   2026-12-03T13:23:17Z
+adi.pb     456 bytes                           2026-12-03T13:23:26Z
+```
+
+Nine seconds, against `repro272`'s ten; 456 bytes against 458. The second host
+was right to treat a single unverifiable report as load-bearing, so this is the
+replication it asked for:
+
+| host | fresh builds | provisioned |
+| --- | --- | --- |
+| this | `repro272`, `repro273` | **2 / 2** |
+| second | `ios272`, `freshid272` | **0 / 2** |
+
+### `--skip-first-boot` invalidates the test — a trap worth recording
+
+`repro273` was first built with `--skip-first-boot` to control capture timing.
+It then sat in **Setup Assistant** (`com.apple.purplebuddy`, language picker)
+with `setup_done: false` and **no `adi.pb`**. Reported uncritically that reads as
+"a third fresh build also failed", contradicting `repro272` and inverting the
+conclusion. It provisioned 9 seconds after `setup.skip` completed Setup.
+
+**Provisioning happens when Setup completes, not at boot.** A machine parked in
+Setup Assistant has no blob and that fact carries no information.
+
+### `minimal272` is not a model of the second host's failure
+
+Measured here, one attempt on the already-spent machine:
+
+```
+ADIGetIDMSRouting failed! Error: -45050      (second host: -45059)
+AKAnisetteError -8025 / AKUnderlyingADIErrors -45050
+Unable to append header for … /GsService2/fetchAuthMode
+```
+
+**No `Start provisioning response code` line, no `Kicking off Anisette
+provisioning`, no request to `MidService` at all.** It fails at routing and
+gives up, where the second host's machines fail at routing, proceed to
+provision anyway, get `200`, and die at `ProvisioningEnd`.
+
+So the claim earlier in this document that deleting `adi.pb` "reproduces the
+exact failure a fresh guest hits" is **wrong** — different codes, different
+stages. It also means `minimal272` cannot measure a 503 rate: its zero 503s
+come from zero requests, not a healthy path.
+
+### Well-formed and wrong: the day's failure mode
+
+Every near-miss today produced output that was well-formed, exit-zero and
+false: `cfw update-environment` applying nothing, `input.tap` ignoring a
+`label` parameter, an unfocused text field swallowing `input.type`, a retry
+loop with no delay burning 120 tries in a second, and `--skip-first-boot`
+changing what was being measured. None errored.
+
+**The check is always the same: verify in the guest that the trigger fired
+before trusting the measurement.**
