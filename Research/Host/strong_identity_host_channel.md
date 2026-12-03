@@ -1658,3 +1658,187 @@ hardware.
 The UIK patch is **still applied** to `standard272`; its undo log is
 `/private/tmp/uik_undo.json` (copied to the session scratchpad, since
 `/private/tmp` does not survive a host reboot).
+
+## Reading the request against the client that builds it (2026-12-03)
+
+The SIK/UIK result left one question: which ECC signature is Apple verifying,
+and against what. Rather than keep guessing at the server, this round read the
+schema out of the client and checked our captured request against it.
+
+`DeviceIdentity` in the 27.2 guest cache carries the whole vocabulary under
+recoverable symbols: `baa_rkproperties_create_data` /
+`baa_rkproperties_from_data` (0x22E71C534 / 0x22E71CADC) serialise and parse a
+35-slot struct, and `baa_rkproperties_has_required_fields` (0x22E71C3AC) names
+the six that are mandatory. Walking `from_data`'s `ADRL _kMAOptionsBAA…` /
+`STR [X20,#off]` pairs gives the full key list in slot order:
+
+| off | key | | off | key |
+|-----|-----|-|-----|-----|
+| 0x00 | `UniqueChipID` *(required)* | | 0x90 | `UIKPublicKey` |
+| 0x08 | `ChipID` *(required)* | | 0x98 | `SIKPublicKey` |
+| 0x10 | `BoardId` *(required)* | | 0xA0 | `UCRT` |
+| 0x18 | `SecurityDomain` *(required)* | | 0xA8 | `SCRT` |
+| 0x20 | `SerialNumber` | | 0xB0 | `AppIDKey` |
+| 0x28 | `SCRTAttestation` | | 0xB8 | `MFiProperties` |
+| 0x30 | `CertType` | | 0xC0 | `MFiPPUID` |
+| 0x38 | `Validity` | | 0xC8 | `MFiData` |
+| 0x40 | `CACert` | | 0xD0 | `OSBuildVersion` |
+| 0x48 | `OIDSToInclude` | | 0xD8 | `VMHostIdentityCertificate` |
+| 0x50 | `RKCertificationPublicKey` *(required)* | | 0xE0 | `VMIdentityAttestation` |
+| 0x58 | `RKSigningPublicKey` | | 0xE8 | `DirectAttestationCertificate` |
+| 0x60 | `Image4Manifest` | | 0xF0 | `AppSpecificData` |
+| 0x68 | `LiveImage4Manifest` | | 0xF8 | `UseIM4C` |
+| 0x70 | `FWImage4Manifest` | | 0x100 | `DeviceLocalPolicyCertificate` |
+| 0x78 | `LocalPolicy` | | 0x108 | `MatterSubjectDN` |
+| 0x80 | `Cryptex1Image4Manifest` | | 0x110 | `RequestVersion` |
+| 0x88 | `RepairImage4Manifest` *(0x98 required)* | | | |
+
+### `VMIdentityAttestation` is never filled — by the client, not by us
+
+`VMIdentityAttestation` looked like the missing piece: we send the host's
+certificate but no proof the host possesses the matching key. It is not
+missing. In `create_baa_info` the struct lives at `SP+0x148`, so slot 0xD8 is
+`var_1F0` and slot 0xE0 is `var_1E8`, and the only two writes in the whole
+function are adjacent:
+
+```
+0x22E70D1C8  STR  X0,  [SP,#0x410+var_1F0]   ; VMHostIdentityCertificate
+0x22E70D1CC  STR  XZR, [SP,#0x410+var_1E8]   ; VMIdentityAttestation <- always 0
+```
+
+`create_baa_info` calls `vm_copy_host_certificate` (0x22E70E824), which returns
+a single `NSData` — the certificate alone. The host *signature* has its own
+producer, `vm_create_host_key_signature` (0x22E70EBD4), and its only callers
+are `DeviceIdentityCreateHostSignature` and its completion-block sibling —
+a separate API that `create_baa_info` never touches. So on 27.2 the BAA request
+carries the host certificate with no host signature by design.
+
+The body is just as tight: `baa_request_body_create_dictionary` (0x22E717DC4)
+builds exactly three keys — `RKCertification`, `RKProperties`,
+`RKPropertiesSignature` — plus an optional fourth, `RKSigning`, when the caller
+used the RK signing interface. We send the three.
+
+**Nothing is missing from our request.** It is byte-for-byte what this version
+of `DeviceIdentity` produces.
+
+### The request is internally consistent
+
+Every field that can be cross-checked against the Apple-signed ticket matches:
+
+| RKProperties | Image4Manifest | |
+|---|---|---|
+| `UniqueChipID` -4457789549331050116 | `ECID` C222C005F4AC917C | same value |
+| `ChipID` 65025 | `CHIP` 0xFE01 | same |
+| `BoardId` 144 | `BORD` 0x90 | same |
+| `SecurityDomain` 1 | `SDOM` 01 | same |
+
+### What the ticket actually is
+
+`Image4Manifest` and `FWImage4Manifest` are the **same blob**, byte-identical
+(SHA-256 `4c00ef67…`). It is a genuine Apple ticket, and it is not an iPhone's:
+
+```
+ostp  Darwin Cloud
+prtp  ComputeModule14,2
+tagt  VRESEARCH101AP
+love  24.2.115.0.0,0
+subject  CN=ZFE01-SDOM1-TssLive-ManifestKey-RevA-DataCenter, O=Apple Inc.
+issuer   CN=Apple DDI Secure Boot Root CA - G1, O=Apple Inc.
+```
+
+Two things follow. First, the whole manifest chain is RSA-4096 /
+`sha384WithRSAEncryption` — there is **no ECC signature anywhere in it**, so
+the error's "ECC signature verification failed" is not about the ticket.
+Second, it chains to `Apple DDI Secure Boot Root CA - G1`, the data-centre
+root, not the consumer Secure Boot root.
+
+It also describes build 24B115 while `OsBuildVersion` reports 24B119. That is
+not drift we introduced; it is structural. `vm list` says it plainly for all
+three machines: `cloudOS 27.2 (24B115)`, `ios 27.2 (24B119)`. The ticket
+describes the CloudOS boot chain, `OsBuildVersion` describes the grafted iOS,
+and on real hardware those are one OS with one build.
+
+### The host half is live and healthy
+
+`VMHostIdentityCertificate` is a current Apple-issued BAA leaf:
+
+```
+subject  CN=ab209f761d029b36efc8e47701a4795814aef6d1d9a712cbe76e3c38fe0e4c29,
+         OU=BAA Certification, O=Apple Inc.
+issuer   CN=Basic Attestation User Sub CA1, O=Apple Inc.
+ecdsa-with-SHA256, P-256, notBefore 2026-12-02, notAfter 2027-12-03
+```
+
+Issued the day before this capture. The Mac host's own BAA works; it is only
+the guest's attestation that is refused.
+
+### Where that leaves the ECC signature
+
+Of the ECC signatures reachable in the request:
+
+- `RKPropertiesSignature` — P-256/SHA-256 over the raw `RKProperties` bytes,
+  verifies locally against `RKCertificationPub` (checked again this round).
+- the VM host certificate chain — Apple-issued and current.
+- the manifest chain — RSA, so not it.
+
+That leaves only the signature **sealed inside `RKCertification`**, which is an
+ECIES envelope we cannot open:
+
+```
+SEQUENCE { INTEGER 2, SEQUENCE {
+  OCTET STRING(32)  FE02DECA90B4FD52DA1C016730A81DCB281F6C4DBB973E6B8438E6827530A177
+  OCTET STRING(65)  0x04 … ephemeral P-256 point
+  OCTET STRING(16)  IV
+  OCTET STRING(16)  IV
+  OCTET STRING(n)   ciphertext } }
+```
+
+The 32-byte recipient id is identical in `RKCertification` and in activation's
+`scrt-part1` and `scrt-part2` — one constant shared by two different Apple
+services, which is what a fixed recipient key id looks like. It is **not** the
+SHA-256 of `SIKPub`, `RKCertificationPub`, the host certificate or the host
+key, and it does not appear literally in `OpenSEP.bin`,
+`AVPSEPBooter.vresearch1.bin`, `SEPStorage`, `nvram.bin`, any
+`FirmwareOriginals` file, or the extracted `sepi` payload of
+`sep-firmware.vresearch101.RELEASE.im4p` (3,407,872 bytes, plaintext enough to
+show `SEPOS`, `SEPD`, `AESSEP`, `scrd`, `sks`).
+
+### Correction: what the UIK run actually demonstrated
+
+The previous section claimed the forced-UIK patch "took effect" because
+`RKCertificationPub` and the `RKCertification` length changed. That inference
+does not hold. Comparing all four captures:
+
+| capture | RKCertification | RKCertificationPub |
+|---|---|---|
+| `body.bin` | 1509 | `041155d0…` |
+| `body2.bin` | 1509 | `041155d0…` |
+| `body_scrt0.bin` | 1510 | `04a22721…` |
+| `body_uik.bin` | 1508 | `0415a343…` |
+
+Two consecutive runs with no change at all (`body.bin`, `body2.bin`) are
+*identical*, so the attestation is cached rather than minted per request — but
+`body_scrt0.bin` came from the `avp-scrt-override` attempt, which we later
+established could never work (`DeviceIdentityCopyAttestationDictionary` is a C
+function), and it produced fresh key material anyway. Regeneration therefore
+tracks something else, probably the reboot, and new key material is not
+evidence that a patch changed behaviour.
+
+The forced-UIK result still stands, on better evidence: the patcher's own
+before/after disassembly at both sites
+(`csel w1, wzr, w8, ne -> mov w1, #2` at 0x22E70B144 and 0x22E70CD10) shows the
+bytes changed, and the guest booted from that cache. What is *not* established
+is any observable downstream difference — and Apple's reply was byte-identical
+either way.
+
+### Standing
+
+Apple's answer has been the same 102 bytes across all four captures, including
+two that differ only in cached key material. The client-side construction is
+complete and self-consistent; the host half is live; the one remaining ECC
+signature is inside a container we cannot open, produced by a SEP whose
+attestation ties to a Darwin Cloud data-centre boot chain rather than to an
+iPhone. Distinguishing "this SEP's key material is not Apple-provisioned" from
+"the server cross-checks attested facts against a manifest that describes a
+different product" still needs a reference capture from real hardware, which
+this machine cannot produce.

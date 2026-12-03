@@ -24,7 +24,7 @@ public enum FirmwareGuestIdentityPatchSet {
     /// Preboot device tree, run by `cfw install`.
     public static let prebootDeviceTreeIdentity = "preboot-exp-devicetree_identity"
 
-    /// The shared-cache branch that sets scrtAttestation on a VM, run by `cfw install`.
+    /// The shared-cache key-type select feeding security_create_system_key_attestation, run by `cfw install`.
     public static let attestationUIK = "dyld-exp-attestation_uik"
 
 
@@ -83,10 +83,9 @@ public enum FirmwareGuestIdentityPatchSet {
                 identifier: attestationUIK,
                 title: "Attest the UIK instead of the SIK",
                 summary: """
-                Skips the scrtAttestation option DeviceIdentity sets purely because the device \
-                is a VM, so create_baa_info attests the UIK (system key type 2) rather than the \
-                SIK (type 0). A research lever for the vmbaa rejection, which is the one element \
-                of that request that has never verified. Off by default.
+                Rewrites the key-type select in create_baa_info so the UIK (system key type 2) \
+                is attested rather than the SIK (type 0). A research lever for the vmbaa \
+                rejection; measured 2026-12-03, Apple refuses both identically. Off by default.
                 """,
                 target: .dyldSharedCache,
             ),
