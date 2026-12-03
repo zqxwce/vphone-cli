@@ -2565,3 +2565,47 @@ The server sent a substantive answer to `finishMachineProvisioning` and `adid`
 refused it. That is the failure, and it is a different class from the `503`.
 
 Captures on the second host: `~/vphone-adi-captures/2026-12-03/`.
+
+## The SEP nonce hypothesis is refuted (2026-12-03)
+
+The second host found `ios272`'s ticket `snon` to be `0xDEADBEEF` filler and its
+`OpenSEP.bin` byte-identical to the pristine bundle ROM, against `minimal272`'s
+genuine `snon` and patched ROM, and proposed that `ADIProvisioningEnd` rejects
+the finish payload because it seals against device-bound keys a filler nonce
+cannot back. They named the check that would kill it: a filler `snon` on
+`standard272`.
+
+**`standard272` has a filler `snon` and the stock ROM.** Measured here:
+
+| machine | ticket `snon` (both copies) | `OpenSEP.bin` sha256 | size | Anisette |
+| --- | --- | --- | --- | --- |
+| `standard272` | `efbeadde` x5 — **filler** | `92690b9c…b08b12` — **stock** | 147512 | **works** |
+| `standard272-clone` | `efbeadde` x5 — filler | `92690b9c…b08b12` — stock | 147512 | — |
+| `minimal272` | `35214203e478e65352bb9f32891111f8680a67af` | `bdd12a20…c081` — patched | 147624 | provisioned 2 Dec |
+| pristine bundle ROM | — | `92690b9c…b08b12` | 147512 | — |
+
+`standard272`'s ROM hash equals the bundle's and equals `ios272`'s. Its `snon`
+is the same filler as `ios272`'s, in both ticket copies (offsets 973655 and
+27283856; the entry at 916484 is a `010100ff` variable definition, not a ticket
+nonce).
+
+So a filler `snon` on a stock OpenSEP does **not** prevent provisioning:
+`standard272` has exactly that configuration and has a working `adi.pb`. The
+hypothesis is dead on the criterion its author set.
+
+### What this costs and what it buys
+
+It removes a confound rather than finding a cause. `minimal272` differed in two
+ways at once — patched ROM *and* provisioned a day earlier — and the SEP half is
+now excluded. `standard272` and `ios272` are matched on preset, allowed and
+blocked patches, iOS build, cloudOS build, device, SEP ROM hash and `snon`.
+
+**The remaining difference between them is when their `adi.pb` was minted.**
+That puts the temporal reading back as the leading explanation, which is
+uncomfortable because it is the one the project owner disputes, and because the
+`200` -> `-43004` shape still does not look like an outage.
+
+One hole, stated rather than papered over: this assumes `standard272`'s `adi.pb`
+was minted on `standard272` under this ROM. It has not been verified that the
+blob originated there rather than being copied in, and verifying it needs the
+disk mounted.
