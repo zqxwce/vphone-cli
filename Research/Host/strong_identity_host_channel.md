@@ -2231,3 +2231,64 @@ Two consequences for anyone testing this:
 2. **Fix ADI first; it needs no account at all.** A sign-in test is only
    meaningful once `ADIProvisioningEnd` succeeds. Until then, repeated attempts
    risk rate-limiting or locking a real account while being unable to succeed.
+
+## ADI provisioning is broken for everyone, not just fresh guests (2026-12-03)
+
+The previous section left open whether a *fresh* guest can provision ADI. The
+answer is that freshness is not the variable.
+
+Both machines here hold a provisioned `adi.pb`:
+
+```
+standard272  /private/var/containers/Data/System/C4CCAF2C-…/Library/adi.pb  448 B  2026-12-02T13:13:51Z
+minimal272   /private/var/containers/Data/System/A8CC1292-…/Library/adi.pb  454 B  2026-12-02T20:21:04Z
+```
+
+`minimal272` wrote its copy **16 seconds** after the container was created — a
+fast, clean first-time provisioning. Both were provisioned on 2 December.
+
+### The test
+
+`minimal272`'s `adi.pb` was backed up, deleted, and the Apple Account sheet
+driven to force re-provisioning. It **could not re-provision**, and the failure
+is the same one a fresh guest on a different host produces:
+
+```
+A6: /private/var/containers/Data/System/A8CC1292-…/Library/adi.pb
+A7: 2
+A4: 4294922244      # 0xFFFF5704 = -45052
+A5: 4294922244
+```
+
+`adi.pb` did not come back. So a machine that provisioned successfully on 2
+December cannot provision on 3 December, with the identical internal error,
+on the same host, the same device identity, the same build and the same patch
+selection.
+
+**ADI provisioning is therefore not a fresh-guest problem and not a guest
+configuration problem.** It is temporal. That fits the other observation from
+the second host: `MidService/startMachineProvisioning` returning HTTP 503 on
+roughly half of all attempts, with an HTML edge/proxy error page rather than an
+API response. A provisioning service in that state answering
+`finishMachineProvisioning` with a 200 the client then refuses is an ordinary
+way for a degraded backend to look from the outside.
+
+### Consequence for the RE question
+
+Breaking into `adid`/`libadi` to find what rejects that 200 would be chasing
+behaviour that worked 24 hours earlier on this very machine. That is the wrong
+time to spend a reverse-engineering budget. **Retest before investing**: if
+provisioning works again, it was an incident; if it still fails after several
+days, the RE is justified and `-45052` is the thing to chase.
+
+### Cost, recorded honestly
+
+`minimal272`'s Anisette is now **broken**. Restoring the backed-up `adi.pb`
+byte-for-byte brought the file back but not the function — `akd` then reports
+`AKAnisetteError -8025` instead of the earlier `-8004`, so the provisioning
+state is evidently not contained in that file alone. It cannot re-provision
+while the service is failing, so it stays broken until provisioning recovers.
+
+`standard272` was deliberately left untouched for exactly this reason and
+remains the working reference: its `adi.pb` is intact and it produces no
+Anisette errors. **Do not delete `adi.pb` on a machine you still need.**
