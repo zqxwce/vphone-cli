@@ -2326,3 +2326,66 @@ phone hotspot is enough) separates them in minutes.
 Apple's public system status page does **not** settle it: it does not track GSA
 or MidService, and the only open incident today is Apple Cash. Absence of a
 listing there is not evidence either way.
+
+## The egress is clean at rest, and why that does not close the question (2026-12-03)
+
+The one item the second host flagged as unchecked: both Macs share a network, so
+"Apple is down" and "this egress changed" were not separated. Probing from here
+narrows it but cannot close it, and the reason it cannot is worth writing down
+so the test is not run at the wrong moment.
+
+### Measured
+
+| Probe | Result |
+| --- | --- |
+| Host -> `gsa.apple.com/grandslam/MidService/startMachineProvisioning`, x20 | 20/20 `401`, zero `503` |
+| Guest `ios272` -> same endpoint, x20 | 20/20 `401`, zero `503` |
+| TLS | `ssl_verify_result=0`, issuer `Apple Server Authentication CA` |
+| Peer | `17.157.64.66`, via `gsa.idms-apple.com.akadns.net` |
+
+The guest's path matters more than the host's: the `503`s came from a guest, and
+a guest NATs through the host, so an identical clean result on both ends means
+the `503` is **not a standing property of this egress**. No interception, no
+throttling, no injected edge.
+
+### The hotspot test cannot run before the retest
+
+The discriminator is the `503`, and the `503` does not exist at rest — 40/40
+clean above. Swapping egress now compares a clean path against a clean path and
+proves nothing in either direction. The network test only discriminates
+**during a live failing provisioning attempt**, so it has to run simultaneously
+with the retest, not before it.
+
+### This host cannot tether unaided
+
+- Wi-Fi service disabled (`All Wi-Fi network services are disabled`)
+- `scutil --nc list` empty — no VPN profile
+- `en93` is a VM bridge member (`02:00:00:00:00:00`, `PROMISC`), not a tether
+- no global IPv6, and `gsa.apple.com` publishes no `AAAA`
+
+So the paired test needs either a USB-tethered phone with Personal Hotspot on,
+or the Wi-Fi service re-enabled and a hotspot joined. With one of those present,
+`curl --interface` binds the host probe without touching the default route — but
+the guest NATs through the host, so putting *guest* traffic over the hotspot does
+mean flipping the host's default route.
+
+`ios272` has no `adid` container at all, so forcing a provisioning attempt there
+to produce a live failure destroys nothing and submits no sign-in.
+
+### Trap: the jbroot `curl` has no CA store
+
+It returns `000` on every HTTPS request, which reads exactly like a dead guest
+network and is not. It needs an explicit bundle:
+
+```sh
+security find-certificate -a -p \
+  /System/Library/Keychains/SystemRootCertificates.keychain > /tmp/ca.pem
+# then: curl --cacert /tmp/ca.pem ...
+```
+
+### What this does and does not establish
+
+Establishes: the path and the HTTP front end are healthy from both host and
+guest, and the `503` is not continuous. Does **not** establish anything about the
+provisioning backend, nor rule out a per-client or authenticated-path block —
+an unauthenticated `401` exercises neither.
