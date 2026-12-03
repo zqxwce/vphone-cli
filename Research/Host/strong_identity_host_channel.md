@@ -1579,3 +1579,82 @@ Unresolved: which ECC signature Apple is verifying, and against what. The
 `scrtAttestation`/SIK hypothesis is untested because the override does not
 reach this path — finding where `scrtAttestation` is actually chosen for the
 akd BAA request is the next concrete step.
+
+## The SIK/UIK question, settled: Apple rejects both identically (2026-12-03)
+
+### Where `scrtAttestation` is actually chosen
+
+Decompiling `create_baa_info` in the guest's own `DeviceIdentity` (symbols are
+intact in the DSC extract; the image's `__text` is `0x22c4ea298`–`0x22c507c88`,
+so the addresses differ from the live guest's slide):
+
+```c
+v240 = objectForKey(options, <key>);
+if ( isNSNumber(v240) ) v355 = v240;              // caller's value
+else                    v355 = &unk_27424AA00;    // default
+...
+if ( truthy(v355) ) v45 = 0;    // SIK, system key type 0
+else                v45 = 2;    // UIK, type 2
+security_create_system_key_attestation(a1, v45, v354, &v375);
+```
+
+Two consequences:
+
+1. **The default when the option is absent is truthy**, i.e. the SIK. This is
+   why the older `patch-attestation-uik` — which made the option-*setting*
+   branch unconditional so the key would be absent — changed nothing, and it
+   confirms the earlier note that "`create_baa_info` has its own default (same
+   value)". The `--dry-run` of that older build still shows its shape:
+   `cbz w0, <skip> -> b <skip>` at `0x22E711CA4` and `0x22E7136A0`.
+2. `DeviceIdentityCopyAttestationDictionary` is a **C function**, not an
+   Objective-C method. The shim's `copyAttestationDictionary` swizzle is
+   therefore not on this path at all, which is why
+   `/private/var/tmp/avp-scrt-override` had no effect and logged nothing. That
+   override cannot work as written.
+
+The lever that does work is the current `DyldSharedCacheAttestationKeyPatcher`,
+which rewrites the select itself and is only in the repo — no built bundle
+carries it, so the `VPhone` scheme has to be built first.
+
+### The experiment
+
+```
+[.] key-type select at 0x22E70B144
+[.] key-type select at 0x22E70CD10
+[+] forced the UIK at 0x22E70B144 (csel w1, wzr, w8, ne -> mov w1, #2)
+[+] forced the UIK at 0x22E70CD10 (csel w1, wzr, w8, ne -> mov w1, #2)
+[+] re-attest: wrote slot 6338, 6339 of dyld_shared_cache_arm64e.38
+```
+
+Applied to `standard272` with `--undo-log`. It took effect: a new reference key
+was generated (`RKCertificationPub` `041155d0…` → `0415a343…`) and a new
+attestation was produced (`RKCertification` 1509 → 1508 bytes). `SIKPub` is
+unchanged, and `RKProperties` still *reports* `scrtAttestation = 1` — that
+field is informational; the patch forces the key type downstream of it.
+
+### Result: identical rejection
+
+```
+-----BEGIN ERROR-----
+29:ECC signature verification failed: input data incorrect.
+-----END ERROR-----
+```
+
+Byte-for-byte the same response as the SIK run.
+
+**The rejection is not specific to the SIK.** Apple refuses a UIK attestation
+from this SEP in exactly the same way, with the same message. That eliminates
+the whole key-selection line of enquiry — the forced-UIK patch, the
+`scrtAttestation` override, and the "SIK is chosen because we're a VM"
+reasoning that motivated them.
+
+What remains is that **no attestation this SEP produces is acceptable**,
+whichever system key signs it. That is consistent with the attestation not
+being rooted in key material Apple provisioned, but it is now the surviving
+hypothesis rather than an assumed one, and this machine cannot distinguish it
+from a canonicalisation mismatch without a reference capture from real
+hardware.
+
+The UIK patch is **still applied** to `standard272`; its undo log is
+`/private/tmp/uik_undo.json` (copied to the session scratchpad, since
+`/private/tmp` does not survive a host reboot).
