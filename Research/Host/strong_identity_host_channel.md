@@ -3071,3 +3071,63 @@ re-keys the host-key cache by ECID in the same area.
 
 Bisect the three on the second host, or simply build at `7541934c` and confirm
 provisioning returns. The tether is no longer needed.
+
+## Confirmed: `98d0ff82`, and the fix was already committed (2026-12-03)
+
+The second host ran the A/B within one host: `anchor276`, fresh machine, bundle
+rebuilt at `7541934c`, same egress, same SIP config, same recipe.
+
+```
+adid container  2026-12-03T14:48:31Z
+adi.pb          2026-12-03T14:48:34Z    3 seconds, 444 bytes
+akd capture     zero ADI errors, zero 503s, zero "Kicking off Anisette provisioning"
+                150 adid / 381 akd lines, against 822/1423 while failing
+```
+
+The only delta against the failing bundle is **`98d0ff82`**.
+
+### Mechanism
+
+`98d0ff82`'s live change is a **global, non-ECID-keyed host-key cache** at
+`/tmp/vphone-hostkey-own.bin` that short-circuits minting. Every VM on the host
+then reuses the key minted for whichever machine booted first. A host key is
+bound to one ECID, so the guest's `hostkey.bin` matches nothing.
+`ProvisioningStart` has nothing to attest and succeeds; `ProvisioningEnd` seals
+against identity and receives a correctly-sized refusal — the `200` -> `-43004`
+shape, deterministic rather than flaky.
+
+### The fix was committed at 07:00 the same morning
+
+`1da80a6a` keys the cache per ECID (`/tmp/vphone-hostkey-own-<ecid>.bin`) and is
+an ancestor of `HEAD`. **Its commit message states the bug exactly:** "a host
+key is bound to a single ECID, so a second machine was handed the first
+machine's key and its guest `hostkey.bin` matched neither."
+
+The broken window is `98d0ff82` **without** `1da80a6a`. The second host's bundle
+fell inside it. A whole day went to Apple, the egress, SIP, templates, cloudOS,
+the SEP nonce and `adid` obfuscation because nobody asked whether the failing
+host's bundle predated a fix already in the tree.
+
+**First question when one host fails and another does not: what does each one's
+binary contain?** Not what the config says, what the binary is.
+
+### Which bundle a VM actually runs depends on how it was launched
+
+Both sessions observed this and drew opposite conclusions; both were right for
+their own path:
+
+- `vphone-cli vm launch` run **directly from a bundle** uses that bundle's
+  sibling `vphone-vm` (`VPhoneGuestLaunchPlanner` resolves beside the running
+  executable) — `launchpad.json` is ignored.
+- Launched **through Launchpad**, the machine's `launchpad.json` binding wins,
+  regardless of which `vphone-cli` is invoked.
+
+So `launchpad.json` saying `2.19.0` on a machine demonstrably running
+`2.19.0-local.f191cd18` is not a contradiction. **`ps -axo command | grep
+vphone-vm` is the only answer that counts**, and this document asserted the
+metadata version as fact before checking the process.
+
+Corollary: a rebuilt bundle has a new cdhash, so `vphone-escalator allow` must
+be re-run; and **testing a bundle change requires creating a new machine** — a
+rebuild plus relaunch of an existing machine silently keeps the old binary and
+makes the change look like it had no effect.
