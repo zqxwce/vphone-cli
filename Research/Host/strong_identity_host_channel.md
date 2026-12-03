@@ -1515,3 +1515,67 @@ problem.
 Next step is to find where that identifier is derived in OpenSEP and whether it
 can be made to depend on the ECID, the way the research seed now does
 (`0001-protocol-derive-research-seed-from-ecid.patch`).
+
+### CORRECTION: the constant 32-byte prefix is probably not the bug (2026-12-03)
+
+The previous section called the shared `FE02DECA…7530A177` prefix "a single,
+concrete, falsifiable explanation" for both rejections. **That overstated it,
+and the supporting inference was never verified.**
+
+The claim rested on "this should be device-unique". Two things argue against it:
+
+1. `scrt-part1` and `scrt-part2` are **two different sealed blobs on the same
+   device**, and they carry the *same* prefix. A per-blob or per-key identifier
+   would differ between them.
+2. The field's position — 32 bytes, then an ephemeral P-256 point, then two
+   IVs, then ciphertext — is equally consistent with a **recipient/context
+   identifier**: the key the blob is sealed *to*. Apple's receiving key is the
+   same for every device, so a constant there would be correct behaviour, not a
+   defect.
+
+No copy of the value was found in `OpenSEP.bin`, the OpenSEP source tree, the
+guest shim, the host key blob, the strong-identity blob, or `mobileactivationd`
+(searched full value and an 8-byte anchor). So it is computed, but nothing
+establishes *from what*. **Whether it is device-unique on real hardware is
+unknown here, and settling it needs a capture from a real device, which this
+machine cannot produce.** Treat the constancy as an observation, not a cause.
+
+### `scrtAttestation` could not be toggled on this path
+
+`SIKPub` (P-384) is sent but **nothing in the request is signed with it** —
+`RKPropertiesSignature` is `RKCertificationPub`'s P-256 key, verified above. If
+Apple expected the SIK to sign, the error would read exactly as it does, so the
+selector was worth testing.
+
+The shim carries an override for it (`/private/var/tmp/avp-scrt-override`,
+"0" or "1", applied in the `copyAttestationDictionary` swizzle). Writing "0",
+clearing the dumps and the strong-identity cache, and re-driving the sheet
+produced a fresh request — but `RKProperties` still reports
+`scrtAttestation = 1`, and no `scrtAttestation forced` line appears in the log.
+**The swizzle is not on the path akd/mobileactivationd take for this request**,
+so the experiment did not run. The response was byte-identical:
+
+```
+29:ECC signature verification failed: input data incorrect.
+```
+
+Between the two captures only `VMHostIdentityCertificate` changed (2281 vs
+2280 bytes — it is minted per request, so DER length varies). Everything else,
+including `Image4Manifest`, `FWImage4Manifest`, `SIKPub` and
+`RKCertificationPub`, was identical.
+
+Re-driving the sheet has a trap worth recording: once the sheet has advanced to
+the email screen, tapping the earlier coordinates does nothing and **no new
+attestation is fetched**. `apps.terminate com.apple.Preferences` and relaunch
+is required. The screen also sleeps between runs, and taps on a sleeping screen
+are silently discarded — wake and confirm `screen_off=false` before every
+single drive, not once at the start.
+
+### Honest state
+
+Reachable and reproducible: the `vmbaa` 400. Known good: the AVP channel, the
+host key, `VMHostIdentityCertificate` (Apple-issued), `RKPropertiesSignature`.
+Unresolved: which ECC signature Apple is verifying, and against what. The
+`scrtAttestation`/SIK hypothesis is untested because the override does not
+reach this path — finding where `scrtAttestation` is actually chosen for the
+akd BAA request is the next concrete step.
