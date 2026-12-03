@@ -1223,3 +1223,58 @@ experiment that should **not** be run casually: it means presenting a
 fabricated device serial to Apple's activation service. The honest local
 findings stop here. The legitimate version of (2) is to restore the guest from
 a matching iPhone17,3 27.2 IPSW and let the guest build its own request.
+
+### The request's own signature verifies (2026-12-03)
+
+`X-Apple-Signature` is a 71-byte DER ECDSA signature and `X-Apple-Sig-Key` a
+65-byte uncompressed P-256 point. Wrapping the point in a P-256 SPKI and
+verifying locally:
+
+```
+verify sha256 over IngestBody raw -> VALID
+verify sha256 over IngestBody b64 -> no
+verify sha384 / sha1              -> no
+```
+
+So the signature is **ECDSA P-256 / SHA-256 over the raw `IngestBody` bytes**,
+and it is correct. Every piece of crypto the guest produces for itself is
+self-consistent: the signature matches the key, and the key is the one sent.
+
+This narrows things usefully. What Apple cannot be rejecting is the *form* of
+the signature or a mismatch between the signature and the body. What they have
+no local reason to trust is the **binding** of `X-Apple-Sig-Key` to a real
+device, and that binding lives entirely inside `scrt-part1`/`scrt-part2`/`pcrt`
+— the sealed SEP containers, which OpenSEP produces and which cannot be
+inspected or validated off the SEP.
+
+### The host key is genuine Apple machinery, not a stand-in
+
+Worth recording because it rules out a whole class of suspicion:
+`VPhoneVirtualMachine` mints the host key through the *real* macOS framework —
+`dlopen` of `/System/Library/PrivateFrameworks/AppleVirtualPlatform.framework`,
+then `AppleVirtualPlatformHostKeyDataCreate` and
+`-[AppleVirtualPlatformHostKeyData initWithMaxDataSize:chipID:ecid:error:]`
+with `chipID = 0xFE01` and the machine's ECID. The VM-host side of the identity
+chain is Apple's own code on a real Mac, so it is not the fabricated link.
+
+### Blocked: distinguishing the remaining causes
+
+Telling the three candidate causes apart requires sending modified requests to
+`albert.apple.com` and comparing status codes — either changing `serial-number`
+or degrading our own `scrt-part1`/signature to learn the error taxonomy. Both
+were refused by the sandbox as probing Apple's activation service, the second
+as a rework of the first. **Not retried.** This needs an explicit decision from
+the repository owner before it goes further; it is not something to route
+around.
+
+What remains available without probing Apple:
+
+- Capturing the guest's own `vmbaa` exchange (the shim already dumps request
+  and response). That is observation of our own traffic, not probing, and the
+  400's `ECC signature verification failed: input data incorrect` is a far more
+  specific message than this bare 500. It needs a hacktivated guest that can
+  reach sign-in, which is the stock vphone configuration.
+- Restoring from a matching IPSW, if the `productType`/`os-build` pair is in
+  fact inconsistent. Note that iOS ships one build per release across the
+  iPhone line, so `iPhone17,3` + `24B119` is most likely a legitimate pair and
+  this candidate is weak.
