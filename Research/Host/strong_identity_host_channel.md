@@ -2609,3 +2609,61 @@ One hole, stated rather than papered over: this assumes `standard272`'s `adi.pb`
 was minted on `standard272` under this ROM. It has not been verified that the
 blob originated there rather than being copied in, and verifying it needs the
 disk mounted.
+
+## `adid` is obfuscated: the RE does not start from an xref (2026-12-03)
+
+Static preparation on `adid` from a 27.2 guest (arm64e, 3,001,648 bytes,
+sha256 `c3fc9af1…55b28`). The A-tags are fully enumerated, in a dedicated
+`__oslogstring` section at `0x1002af9b0`, 210 bytes:
+
+```
+2af9b0 A15      2af9f0 A30      2afa0b A28
+2af9b4 A27 - %u 2af9f4 A32      2afa0f A4: %u
+2af9d0 A30 - %u 2afa00 A31      2afa2f A26
+2af9d9 A5: %u   2afa04 A6: %s   2afa40 A33
+```
+
+That confirms the grammar used above: a bare tag is *enter*, `A<n> - %u` is
+*result*. So `A26` -> `A27 - 1` is ProvisioningStart (1 = ok) and `A28` ->
+`A30` -> `A30 - 0` -> `A33` is ProvisioningEnd (0 = fail).
+
+**But there are no static xrefs to `__oslogstring`.** Every `ADRP` to page
+`0x1002af000` resolves to `#0x7b0`/`#0x8b0`/`#0xee0` — scrambled lookup tables
+at the end of `__const` — never to a tag. Pointer-table searches find nothing.
+
+| | |
+| --- | --- |
+| direct `bl` | **35** |
+| `blraa` (PAC'd indirect calls) | 1,450 |
+| `braa` (indirect branches) | 8,072 |
+| instructions | 613,174 |
+| symbols | 127, none ADI-related |
+
+Call sites take the shape `ldrb` table lookup -> `eor` with a constant ->
+computed index -> `ldr x8, [x10, w8, uxtw #3]` -> `blraa x8, x17`. Control flow
+is flattened; both string and function references are computed at runtime. 35
+direct calls across 2.4 MB of text is the whole story.
+
+**Budget the RE accordingly: it cannot begin by following an xref from the A30
+string to its caller.** Defeating this statically means emulating the index
+decoder to resolve the dispatch tables, which is the reverse engineering itself,
+not preparation for it.
+
+### The cheap route, and what it rides on
+
+Hook `_os_log_impl` in `adid` and record the caller's return address when the
+`A30` format pointer is passed. That maps `A30` to code in a single run and
+**rides along on whatever provisioning attempt is made next** — it costs no
+attempt of its own. Frida 17.28.1 is known-good on 27.2 guests.
+
+### There is no `libadi` to reverse
+
+`adid` links only IOKit, Security, Foundation, libbsm, libMobileGestalt,
+libSystem and CoreFoundation — **no CoreADI, no libadi**. The ADI implementation
+is inside `adid` itself, which is consistent with the obfuscation and the 2.4 MB
+of text. Everywhere this document says "the libadi/adid RE", read "the `adid`
+RE". `Security` and `IOKit` are where sealing work would surface under tracing,
+which keeps the ProvisioningEnd-seals-against-device-keys intuition testable
+even though the SEP nonce hypothesis died.
+
+Artifacts on the second host: `~/vphone-adi-captures/adid-analysis/`.
