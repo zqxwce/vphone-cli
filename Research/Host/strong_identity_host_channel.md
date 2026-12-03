@@ -1382,3 +1382,136 @@ the guest cannot reach the host on the AVP identity channel for
 `CopyVMHostCertificateRequest`**, when `setGuestIdentity` on the same channel
 succeeds from the same process. That is a local, inspectable problem on both
 ends, and it blocks BAA before any network request exists.
+
+## The vmbaa 400 is reachable again — root cause of the local failure, and what Apple rejects (2026-12-03)
+
+### Why mobileactivationd could never reach the host
+
+Comparing the two sides of the channel in one capture:
+
+```
+akd:               [avpshim] subsystem 6 reply 3610 bytes      <- works
+mobileactivationd: [avpshim] setGuestIdentity failed kr=0xe00002bc
+networkserviceproxy: [avpshim] setGuestIdentity failed kr=0xe00002bc
+```
+
+`0xe00002bc` is `kIOReturnError`. Every command goes through one function,
+`AppleVirtualPlatformSendSubsystemMessageToHost`, which calls
+`avp_set_guest_identity()` first and **returns NULL if it fails**. The
+`IOServiceOpen` succeeds in all three processes (no "identity service not
+found", no `IOServiceOpen kr=`), so only the `setGuestIdentity` transaction
+itself is refused.
+
+**The host accepts `setGuestIdentity` once per VM session.** The first process
+through — akd, early in boot — succeeds and caches `gIdentitySet`; every later
+process is refused. Because the shim treated that refusal as fatal,
+mobileactivationd never sent a single subsystem message, which surfaced to akd
+as `"Failed to send message to host"` and made BAA unbuildable.
+
+**Fix** (`AVPIdentityShim.c`): a failed `setGuestIdentity` is fatal only for
+`kIOReturnNoDevice`. Anything else logs and continues, letting the subsystem
+message report whether the channel actually works. With that one change
+mobileactivationd reaches the host, `VMHostIdentityCertificate` is obtained,
+BAA info is built, and **the `vmbaa` POST is made for the first time** —
+`vmbaa_body_182.bin` (30038 bytes) and `vmbaa_resp_182.bin` appear.
+
+Rebuild and install:
+
+```sh
+xcrun --sdk iphoneos clang -arch arm64e -dynamiclib -x objective-c -fobjc-arc \
+  -fmodules -O2 -install_name /AppleInternal/Library/Frameworks/AppleVirtualPlatform.framework/AppleVirtualPlatform \
+  -framework Foundation -framework CoreFoundation -framework IOKit -framework Security \
+  -o AppleVirtualPlatform.new VPhoneGuestComponents/AVPIdentityShim/AVPIdentityShim.c
+codesign -f -s - AppleVirtualPlatform.new    # ad hoc, no entitlements, as installed
+```
+then host-mount the stopped machine's System volume and replace
+`/AppleInternal/Library/Frameworks/AppleVirtualPlatform.framework/AppleVirtualPlatform`.
+`guest push` cannot write it — the System volume is read-only from inside.
+
+### Apple's answer, reproduced
+
+```
+-----BEGIN ERROR-----
+29:ECC signature verification failed: input data incorrect.
+-----END ERROR-----
+```
+
+### What the request contains
+
+`RKCertification` (1509 B), `RKProperties` (20062 B), `RKPropertiesSignature` (71 B).
+`RKProperties` decodes to:
+
+| key | value |
+|---|---|
+| `AppID` | `com.apple.akd` |
+| `BoardId` / `ChipID` | 144 / 65025 (`0xFE01`) |
+| `SerialNumber` | `vphone-1337` |
+| `OsBuildVersion` | `24B119` |
+| `scrtAttestation` | 1 |
+| `SIKPub` | 97 B (P-384) |
+| `RKCertificationPub` | 65 B (P-256) |
+| `VMHostIdentityCertificate` | 2281 B |
+| `Image4Manifest` / `FWImage4Manifest` | 5668 B each |
+
+### Two things that are NOT wrong
+
+1. **`RKPropertiesSignature` verifies.** ECDSA **P-256 / SHA-256 over the raw
+   `RKProperties` bytes**, against `RKCertificationPub`. Checked offline. So
+   the signature Apple names is not this one.
+2. **`VMHostIdentityCertificate` is genuine, Apple-issued:**
+
+```
+subject = CN=ab209f761d029b36efc8e47701a4795814aef6d1d9a712cbe76e3c38fe0e4c29,
+          OU=BAA Certification, O=Apple Inc., ST=California
+issuer  = CN=Basic Attestation User Sub CA1, O=Apple Inc., ST=California
+notBefore = Dec  2 05:05:55 2026   notAfter = Dec  3 05:05:55 2027
+```
+
+   The Mac really does hold a BAA certificate from Apple's Basic Attestation
+   User Sub CA1. **The VM-host half of the chain is sound.** Every previous
+   suspicion about the host side being fabricated is wrong — it is Apple's own
+   framework, with an Apple-signed certificate.
+
+### What is left: the SEP seal is not device-unique
+
+That leaves `RKCertification`, the sealed SEP attestation, and the error says
+*"input data incorrect"* rather than "signature invalid" — the signature is
+well-formed but computed over bytes Apple reconstructs differently.
+
+`RKCertification` has the same shape as `drmHandshake`'s `scrt-part1`/`scrt-part2`:
+
+```
+SEQUENCE { INTEGER 2, SEQUENCE {
+  OCTET STRING(32)   <- key identifier
+  OCTET STRING(65)   <- uncompressed P-256 point
+  OCTET STRING(16), OCTET STRING(16)   <- IVs
+  OCTET STRING(n)    <- ciphertext
+}}
+```
+
+**That 32-byte identifier is the same everywhere:**
+
+| blob | machine | endpoint | first OCTET STRING |
+|---|---|---|---|
+| `scrt-part1` | minimal272 | drmHandshake | `FE02DECA…7530A177` |
+| `scrt-part2` | minimal272 | drmHandshake | `FE02DECA…7530A177` |
+| `RKCertification` | standard272 | vmbaa | `FE02DECA…7530A177` |
+
+Two machines with **different ECIDs** (`f12fc69d19c40556` vs
+`c222c005f4ac917c`), two different endpoints, one identifier. On real hardware
+this is derived from the SEP's device-unique UID key and must differ per
+device. Under OpenSEP it does not vary, so it is being derived from something
+that carries no per-device entropy. The value is **not** a literal in
+`OpenSEP.bin` (searched, 0 hits, including an 8-byte anchor), so it is computed
+at runtime from a non-unique input rather than stored.
+
+This is a single, concrete, falsifiable explanation for **both** rejections:
+Apple decrypts/verifies the sealed attestation against the per-device SEP key
+it provisioned, and ours is sealed under a key that is the same on every vphone
+guest. It also explains why the nonce, the manifest, the allowlist, the host
+key and `RKPropertiesSignature` all checked out — none of them were ever the
+problem.
+
+Next step is to find where that identifier is derived in OpenSEP and whether it
+can be made to depend on the ECID, the way the research seed now does
+(`0001-protocol-derive-research-seed-from-ecid.patch`).

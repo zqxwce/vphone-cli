@@ -2,6 +2,7 @@
 // Speaks the AppleVirtualPlatformIdentityUserClient protocol directly.
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOKit/IOKitLib.h>
+#include <dlfcn.h>
 #include <os/log.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -37,7 +38,53 @@ static io_connect_t avp_conn(void) {
     if (gConn) return gConn;
     io_service_t s = IOServiceGetMatchingService(
         kIOMainPortDefault, IOServiceMatching("AppleVirtualPlatformIdentityService"));
-    if (!s) { LOGF("identity service not found"); return 0; }
+    if (!s) {
+        LOGF("identity service not found");
+        // Say *why*: list what AppleVirtualPlatform services do exist, and
+        // whether the identity virtio device (0x1a0c106b) is on the bus at all.
+        // IORegistry walking here is authoritative where the capped ioreg RPC
+        // is not.
+        static const char *probe[] = {
+            "AppleVirtualPlatformIdentityService",
+            "AppleVirtualPlatformIdentityVirtioMessenger",
+            "AppleVirtualPlatformARMPE",
+            "AppleVirtualPlatformHostInfo",
+            "AppleVirtualPlatformIO",
+            "IOVirtioDevice",
+            "AppleVirtIODevice",
+        };
+        for (size_t i = 0; i < sizeof(probe) / sizeof(probe[0]); i++) {
+            io_iterator_t it = 0;
+            int n = 0;
+            if (IOServiceGetMatchingServices(kIOMainPortDefault,
+                                             IOServiceMatching(probe[i]), &it) == KERN_SUCCESS) {
+                io_object_t o;
+                while ((o = IOIteratorNext(it))) { n++; IOObjectRelease(o); }
+                IOObjectRelease(it);
+            }
+            LOGF("probe %-45s count=%d", probe[i], n);
+        }
+        // Walk the whole registry once for anything whose name mentions the
+        // platform, so a renamed/moved service still shows up.
+        io_iterator_t all = 0;
+        if (IORegistryCreateIterator(kIOMainPortDefault, kIOServicePlane,
+                                     kIORegistryIterateRecursively, &all) == KERN_SUCCESS) {
+            io_object_t o;
+            int hits = 0;
+            while ((o = IOIteratorNext(all))) {
+                io_name_t nm = {0};
+                if (IORegistryEntryGetName(o, nm) == KERN_SUCCESS &&
+                    (strstr(nm, "VirtualPlatform") || strstr(nm, "Identity"))) {
+                    LOGF("registry entry: %s", nm);
+                    hits++;
+                }
+                IOObjectRelease(o);
+            }
+            IOObjectRelease(all);
+            LOGF("registry scan done, %d matching entries", hits);
+        }
+        return 0;
+    }
     io_connect_t c = 0;
     kern_return_t kr = IOServiceOpen(s, mach_task_self(), 0, &c);
     IOObjectRelease(s);
@@ -121,7 +168,21 @@ static int avp_set_guest_identity(void) {
                           CFDataGetBytePtr(blob), (uint32_t)CFDataGetLength(blob),
                           &rm, &rb, &kr);
     CFRelease(blob);
-    if (!r) { LOGF("setGuestIdentity failed kr=0x%x", kr); return 0; }
+    if (!r) {
+        // The host takes setGuestIdentity once per VM session. The first
+        // process through (akd, early) succeeds; every later one —
+        // mobileactivationd above all — gets kIOReturnError. Treating that as
+        // fatal aborted the call before any subsystem message was sent, which
+        // is why mobileactivationd reported "Failed to send message to host"
+        // and BAA could never be built. A missing device is still fatal;
+        // otherwise carry on and let the message itself say whether the
+        // channel works.
+        LOGF("setGuestIdentity failed kr=0x%x%s", kr,
+             kr == kIOReturnNoDevice ? "" : "; continuing, the host may already hold an identity");
+        if (kr == kIOReturnNoDevice) return 0;
+        gIdentitySet = 1;
+        return 1;
+    }
     LOGF("setGuestIdentity ok, udid %u bytes", rb);
     free(r);
     gIdentitySet = 1;
@@ -446,14 +507,37 @@ static id hooked_copyAttest(id self, SEL _cmd, id blk, NSDictionary *options, id
 }
 
 static IMP gOrigData, gOrigUpload;
+// Wrap the completion handler too: Apple's rejection reason only exists in the
+// response body, and it is the one thing the request dump cannot show.
+static id wrap_handler(NSURLRequest *req, id handler) {
+    NSString *u = req.URL.absoluteString;
+    if (!handler || !u || [u rangeOfString:@"humb"].location == NSNotFound) return handler;
+    void (^orig)(NSData *, NSURLResponse *, NSError *) = handler;
+    return [^(NSData *d, NSURLResponse *r, NSError *e) {
+        NSHTTPURLResponse *h = [r isKindOfClass:NSHTTPURLResponse.class] ? (NSHTTPURLResponse *)r : nil;
+        LOGF("RESP status=%ld len=%ld err=%s", (long)h.statusCode, (long)d.length,
+             e ? e.localizedDescription.UTF8String : "none");
+        for (NSString *k in h.allHeaderFields)
+            LOGF("RESP hdr %s: %s", k.UTF8String, [[h.allHeaderFields[k] description] UTF8String]);
+        if (d.length) {
+            NSString *p = [NSString stringWithFormat:@"/private/var/tmp/vmbaa_resp_%d.bin", getpid()];
+            [d writeToFile:p atomically:YES];
+            NSString *t = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+            if (t) LOGF("RESP body: %s", [t substringToIndex:MIN(800u, (unsigned)t.length)].UTF8String);
+            else LOGF("RESP body saved to %s (binary)", p.UTF8String);
+        }
+        orig(d, r, e);
+    } copy];
+}
+
 static id hooked_dataTask(id self, SEL _cmd, NSURLRequest *req, id handler) {
     dump_req(req, "dataTask");
-    return ((id(*)(id, SEL, id, id))gOrigData)(self, _cmd, req, handler);
+    return ((id(*)(id, SEL, id, id))gOrigData)(self, _cmd, req, wrap_handler(req, handler));
 }
 static id hooked_uploadTask(id self, SEL _cmd, NSURLRequest *req, NSData *body, id handler) {
     dump_req(req, "uploadTask");
     if (body.length) LOGF("POST uploadBody %ld bytes", (long)body.length);
-    return ((id(*)(id, SEL, id, id, id))gOrigUpload)(self, _cmd, req, body, handler);
+    return ((id(*)(id, SEL, id, id, id))gOrigUpload)(self, _cmd, req, body, wrap_handler(req, handler));
 }
 
 __attribute__((constructor))
@@ -467,6 +551,41 @@ static void avpshim_install_hooks(void) {
     Method mu = class_getInstanceMethod(c, u);
     if (mu) { gOrigUpload = method_getImplementation(mu); method_setImplementation(mu, (IMP)hooked_uploadTask); }
     LOGF("network hooks installed (data=%p upload=%p)", gOrigData, gOrigUpload);
+
+    // Which system keys this SEP actually has. Asked from inside whichever
+    // daemon loaded us, because those carry com.apple.keystore.sik.access while
+    // a hand-rolled probe does not: SecKeyCopySystemKey refuses an unentitled
+    // caller with CryptoTokenKit -6 regardless of whether the key exists.
+    //
+    // Types are SecKeySystemKeyType: 0 = SIK, 1 = GID, 2 = UIK (committed),
+    // 3 = UIK (pending), 4 = DAK. create_baa_info attests type 0 when
+    // scrtAttestation is set and type 2 when it is not, so whether type 2
+    // exists decides if the UIK path is even reachable on this guest.
+    {
+        typedef void *(*scsk_t)(int, CFErrorRef *);
+        scsk_t copySystemKey = (scsk_t)dlsym(RTLD_DEFAULT, "SecKeyCopySystemKey");
+        if (!copySystemKey) {
+            LOGF("systemkey probe: SecKeyCopySystemKey unavailable here");
+        } else {
+            static const char *names[] = { "0 SIK", "1 GID", "2 UIK-committed",
+                                           "3 UIK-pending", "4 DAK" };
+            for (int type = 0; type < 5; type++) {
+                CFErrorRef err = NULL;
+                void *key = copySystemKey(type, &err);
+                if (key) {
+                    LOGF("systemkey %-16s PRESENT", names[type]);
+                    CFRelease(key);
+                } else {
+                    CFIndex code = err ? CFErrorGetCode(err) : 0;
+                    CFStringRef dom = err ? CFErrorGetDomain(err) : NULL;
+                    char d[64] = {0};
+                    if (dom) CFStringGetCString(dom, d, sizeof d, kCFStringEncodingUTF8);
+                    LOGF("systemkey %-16s absent (%s %ld)", names[type], d, (long)code);
+                    if (err) CFRelease(err);
+                }
+            }
+        }
+    }
 
     Class mad = NSClassFromString(@"MobileActivationDaemon");
     SEL a = NSSelectorFromString(@"copyAttestationDictionaryWithCompletionBlock:options:completion:");
