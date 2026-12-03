@@ -2429,3 +2429,80 @@ Establishes: the path and the HTTP front end are healthy from both host and
 guest, and the `503` is not continuous. Does **not** establish anything about the
 provisioning backend, nor rule out a per-client or authenticated-path block —
 an unauthenticated `401` exercises neither.
+
+## The 503 is authenticated-only, and there are two failure modes (2026-12-03, second host)
+
+The second host brought `ios272` to byte-equality with `standard272` (preset
+`standard`, `AllowedPatches` empty, both patches blocked, `libprefsfix.dylib`
+confirmed gone from the guest) and ran **one** forced provisioning attempt
+against a container that has **never held an `adi.pb`**. It still fails, so
+`system-preferences-cfw-followup_groups` is not the cause.
+
+### The clean 401 proves less than this document claimed
+
+Measured from the same guest in the same minute:
+
+| From | Request | Result |
+| --- | --- | --- |
+| guest `ios272` | unauthenticated POST | `401` 5/5 |
+| host | unauthenticated POST | `401` 5/5 |
+| guest `ios272` | akd's real `startMachineProvisioning` | **`503` x2, `200` x1** |
+
+Same URL, same guest, same minute. The caveat this document kept attaching to
+the 40/40 — "an unauthenticated `401` exercises the path and the HTTP front end,
+not the provisioning backend" — is now **demonstrated**, not hypothetical. The
+path is healthy and the provisioning service refuses the real request. Any
+future egress comparison has to be run on the **authenticated** request; the
+unauthenticated probe cannot see this failure at all.
+
+### Two distinct failure modes in one attempt
+
+```
+Start provisioning response code: 503   x2  -> AKAnisetteError -8007
+Start provisioning response code: 200   x1  -> AKAnisetteError -8004
+                                               AKUnderlyingADIErrors -43004
+AKAnisetteError -8025                   x3     (ordinary retry path)
+ADIGetIDMSRouting failed! Error: -45059 x6
+adid A4/A5: 4294922244 = 0xFFFF5704 = -45052, paired with the adi.pb path
+```
+
+- `503` -> `-8007`: the server refuses to start. Consistent with a degraded
+  backend, and the only one of the two an outage explains.
+- `200` -> `-43004` / `-45052`: **the server answers and the client rejects the
+  payload.** An outage does not explain this. It is a client-side rejection of
+  a successful response, which is a different class of problem and the one that
+  would justify the libadi/adid RE.
+
+### `-8025` is not a corruption signature — an earlier retraction was wrong
+
+This document retracted the `adi.pb` A/B on the grounds that restoring a
+byte-identical backup to `minimal272` produced `-8025` instead of `-8004`, read
+as proof the container had been corrupted by the deletion. **`-8025` appears
+three times above on a container that has never held an `adi.pb`.** It is part
+of the ordinary retry path and carries no information about corruption.
+
+That does not by itself revive the A/B, but it removes the evidence the
+retraction rested on, and the post-deletion `minimal272` and the
+never-provisioned `ios272` now look alike in their errors rather than
+distinguishable. The 2-Dec-worked / 3-Dec-fails comparison is back on the table
+and should be re-examined rather than discarded.
+
+### Tooling trap: `cfw update-environment` can exit 0 having done nothing
+
+`fw set-patches --preset standard` rewrote `PatchSelection.plist` and deleted
+the VM-local `PatchPreset.plist` but left `PatchPlan.plist` still naming the old
+custom preset. `cfw update-environment` then resolved `plan.presetIdentifier`
+(`VPhoneCustomFirmwareInstaller.swift:3285`), failed, printed
+
+```
+[!] Preset signin does not resolve from bundled sets; applying the plan as recorded
+```
+
+and **exited 0 having changed nothing** — twice, with `libprefsfix.dylib` still
+on disk both times. Worked around with
+`plutil -replace Preset -string standard .../PatchPlan.plist` and a re-run.
+
+**Exit 0 is not proof the patch set changed.** Check `fw patches` and the guest
+filesystem. This nearly produced a false negative on the test above, which is a
+reminder that a null result from this pipeline needs its premise verified in the
+guest before it is believed.
