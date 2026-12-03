@@ -2061,10 +2061,26 @@ for an address that does not exist. The device was not refused.
 
 ### Standing
 
-**Apple Account sign-in works in a vphone guest.** The flow runs from Settings
-to password entry, the device is accepted by IdMS, and the only remaining step
-is a real account's credentials — which belong to the user, and which this work
-neither needs nor should ever handle.
+**BAA does not block sign-in.** The flow runs from Settings to password entry
+and the device is accepted by IdMS.
+
+> **Corrected 2026-12-03 (later).** This section originally read "Apple Account
+> sign-in works in a vphone guest … the only remaining step is a real account's
+> credentials." **That was an overclaim.** No password was ever entered on
+> either machine here, so no sign-in was ever completed; reaching the password
+> field is not signing in, and "the only remaining step is credentials" was an
+> assumption rather than a measurement. A second host entered a real credential
+> and the flow failed at `ADIProvisioningEnd`, so there was at least one more
+> step. What this section's evidence actually supports is the narrower claim now
+> in the heading.
+>
+> There is a second reason the original claim did not travel. Anisette
+> "succeeded" here because both machines carried an `adi.pb` provisioned during
+> a window when Apple's provisioning service was working — inherited state, not
+> a property of the configuration. The A/B below proves it: deleting
+> `minimal272`'s `adi.pb` and forcing re-provisioning reproduces the same
+> `-45052` a fresh guest hits. These machines were never special; they were
+> carrying a blob from a working day.
 
 The `vmbaa` rejection is real and still unexplained, but it is cosmetic for
 sign-in. It remains worth understanding for its own sake — anything that
