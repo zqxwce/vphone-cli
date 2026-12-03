@@ -2356,18 +2356,42 @@ proves nothing in either direction. The network test only discriminates
 **during a live failing provisioning attempt**, so it has to run simultaneously
 with the retest, not before it.
 
-### This host cannot tether unaided
+### Both hosts can tether (corrects an earlier claim in this section)
 
-- Wi-Fi service disabled (`All Wi-Fi network services are disabled`)
-- `scutil --nc list` empty — no VPN profile
-- `en93` is a VM bridge member (`02:00:00:00:00:00`, `PROMISC`), not a tether
-- no global IPv6, and `gsa.apple.com` publishes no `AAAA`
+An earlier revision of this section claimed "this host cannot tether unaided,
+Wi-Fi service disabled". **That was wrong**, and the second host made the same
+mistake independently, which makes the trap worth recording: asking
+`networksetup` a Wi-Fi question about a non-Wi-Fi device answers
+`All Wi-Fi network services are disabled`. That is a wrong-device response, not
+a system state. Read as a state, it invents a constraint that isn't there.
 
-So the paired test needs either a USB-tethered phone with Personal Hotspot on,
-or the Wi-Fi service re-enabled and a hotspot joined. With one of those present,
-`curl --interface` binds the host probe without touching the default route — but
-the guest NATs through the host, so putting *guest* traffic over the hotspot does
-mean flipping the host's default route.
+What this host actually reports:
+
+| Check | Result |
+| --- | --- |
+| `networksetup -listallnetworkservices` | `Wi-Fi` present, unasterisked = enabled |
+| Wi-Fi hardware port | device **`en0`** (the second host's is `en1` — don't assume) |
+| `networksetup -getairportpower en0` | `On` |
+| `route -n get default` | **already via `en0`**, `192.168.88.57` -> `192.168.88.1` |
+| `profiles status -type enrollment` | DEP `No`, MDM `No` — nothing enforcing anything |
+
+So this host is not merely capable of Wi-Fi, it is *currently routing over it*.
+Joining a hotspot is `networksetup -setairportnetwork en0 <ssid> <pw>`. Both
+Macs can run the paired test; neither is blocked.
+
+Two bullets from that revision survive, one does not:
+
+- `scutil --nc list` empty — no VPN profile. **Stands.**
+- No *globally routable* IPv6 (the `inet6` addresses present are all ULA,
+  `fd00::/8`) and `gsa.apple.com` publishes no `AAAA`. **Stands**, with that
+  wording — "no IPv6" was imprecise.
+- `en93` as a VM bridge member was a **snapshot while a VM was running**, not a
+  standing fact; the interface does not exist at rest. It was never evidence
+  about tethering either way.
+
+Mechanics for the test itself: `curl --interface` binds the *host* probe without
+touching the default route, but the guest NATs through the host, so putting
+*guest* traffic over the hotspot does mean flipping the host's default route.
 
 `ios272` has no `adid` container at all, so forcing a provisioning attempt there
 to produce a live failure destroys nothing and submits no sign-in.
