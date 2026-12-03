@@ -2072,3 +2072,115 @@ genuinely requires a BAA client certificate (rather than Anisette) will still
 hit it — but it is not the blocker this document spent its length assuming it
 was. The sections above stand as an accurate record of what the request
 contains and what has been ruled out; this section corrects what it costs.
+
+## Reproduced on a second machine, and the attestation signature cracked (2026-12-03)
+
+### Reproduction: `minimal272`
+
+The sign-in result above was one machine. `minimal272` was stuck on **Unable
+to Activate** — not a regression but a deliberate earlier choice: its
+`PatchSelection.plist` had `system-mobileactivationd-boot-should_hactivate` in
+`BlockedPatches`, so it was contacting Apple for activation instead of
+hacktivating. Unblocking it is one command plus a guest-environment pass, with
+the machine off:
+
+```
+vphone-cli fw set-patches minimal272 \
+  --block system-apps-cfw-signin_sheets \
+  --block system-preferences-cfw-followup_groups \
+  --allow dyld-exp-attestation_uik \
+  --allow dyld-exp-deviceidentity_client_allowlist
+sudo vphone-cli cfw update-environment minimal272
+```
+
+(`system-apps-cfw-signin_sheets` stays blocked — it removes the sign-in pages.
+One unrelated patch, `dyld-cfw-text_recognition_ane`, failed and was left in
+its prior state.)
+
+It then boots past Setup Assistant to the home screen, and the sign-in flow
+behaves exactly as on `standard272`: Settings → Apple Account → Sign in
+Manually → address → Continue advances to the password field, and the log
+shows the same server-side acceptance, on a different ECID:
+
+```
+08:01:22  akd          No existing IdMS account for username probe@example.com
+08:01:22  Preferences  No existing IdMS account for username probe@example.com
+```
+
+Two machines, two ECIDs, same outcome. The result is not a one-off.
+
+The original selection is saved at `min272_PatchSelection.bak.plist` in the
+session scratchpad, but it is not worth restoring — the blocked hacktivation
+was what kept that guest from booting.
+
+### The GID attestation signature verifies
+
+The earlier section reported that no span verified. That was looking at the
+wrong signature. `openssl asn1parse` stops after the `SEQUENCE(10)`
+AlgorithmIdentifier at 1239 and never reaches the end of the file, so the
+**third** signature — the outermost one — was invisible.
+
+`att_gid.bin` is X.509-shaped, signature last:
+
+```
+SEQUENCE {
+  SEQUENCE  tbs                         [4, 1239)   <- the signed bytes
+  SEQUENCE { OID ecdsa-with-SHA384 }    at 1239
+  BIT STRING                            at 1251; DER ECDSA-Sig-Value [1254, 1357)
+}
+```
+
+- **Signed bytes:** the tbs **TLV including its `30 82 04 CF` header** —
+  `[4, 1239)` on `std`, `[4, 1241)` on `min`. The value-only span `[8, …)`
+  does *not* verify.
+- **Hash:** SHA-384.
+- **Key:** the embedded P-384 point at offset 681 (`std`) / 682 (`min`),
+  rebuilt into a standard SPKI with the prefix
+  `3076301006072a8648ce3d020106052b81040022036200`.
+
+Verified independently on both files, with single-bit tamper controls:
+
+```
+baseline                                 -> VALID
+flip @  20  ECID string in record [2]    -> INVALID
+flip @ 140  illb boot measurement [8]    -> INVALID
+flip @ 855  signer-block chipid+ECID [3] -> INVALID
+flip @1238  last tbs byte                -> INVALID
+flip @1245  sigAlg OID (outside tbs)     -> VALID
+```
+
+The 1245 control is the one that matters: it shows the signature covers the
+tbs TLV and stops there.
+
+### What the structure means
+
+The blob is a **certificate chain**, and the direction is now settled:
+
+- The attested P-256 key is *inside* the signed tbs — `target_pub.bin` is
+  byte-identical to `[1174, 1239)` on `std` and `[1176, 1241)` on `min`. That
+  is what makes the attestation meaningful.
+- The P-384 key signs the whole body. Both keys differ between machines, as
+  per-device keys should.
+- The two *inner* BIT STRINGs are signatures made by issuers **not present in
+  the blob**: `[553, 656)` (ecdsa-with-SHA384) over the P-384 signer block,
+  and `[1076, 1146)` (ecdsa-with-SHA256, ~70 bytes, so a P-256 issuer) over
+  the P-256 block.
+
+An exhaustive sweep confirms those two cannot be closed locally: every ordered
+pair of the 123 DER structural offsets (7,503 spans) × 3 hashes × 4 keys (own
+P-384, own P-256, and the *other* machine's two) × 2 signatures — 180,072
+verifications per file — produced no hits, as did 720 non-contiguous
+reconstructions (block with its own signature removed or zeroed, SPKI+attribute
+TLVs, attribute values without headers, and others). Their issuer keys have to
+come from outside the blob.
+
+**That is the shape of the remaining `vmbaa` question.** The chain runs
+attested key → device P-384 key → a parent (SSCA/GID root) we do not hold.
+Apple validates to a root it recognises. Whether this SEP's parent is a key
+Apple provisioned is exactly what cannot be decided here — but it is now a
+reading supported by the structure rather than a guess.
+
+Incidental: `att_sik.bin`, `att_uik.bin` and `att_uik_pending.bin` use the
+different, sealed envelope described earlier; their large trailing OCTET STRING
+is not DER (it starts `08 ef 35 c9 5a fb …`), so this verifier does not apply
+to them.
