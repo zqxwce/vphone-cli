@@ -2905,3 +2905,46 @@ changing what was being measured. None errored.
 
 **The check is always the same: verify in the guest that the trigger fired
 before trusting the measurement.**
+
+## Artifact 2: a working host logs no ADI errors at all (2026-12-03)
+
+`repro273`, provisioned, driven to a sign-in attempt with every precondition
+verified before measuring — field populated (`probe@example.com`, RFC 2606, no
+password entered), `continue-button` `enabled: true`, capture parameters in
+range — captured 1.22 MB / 3,532 syslog entries across the attempt:
+
+| | second host, per run | `repro273` |
+| --- | --- | --- |
+| `ADIGetIDMSRouting` failures | 6 x `-45059` | **0** |
+| `AKAnisetteError` | `-8004`, `-8025` | **0** |
+| `ADIProvisioningEnd` | `-43004` | **0** |
+| sheet reaches Password field | yes, then fails | **yes** |
+| IdMS answer | — | `No existing IdMS account for username <private>` |
+
+Zero ADI or Anisette errors of any kind. The only Anisette lines are
+`com.apple.ak.anisette.xpc` connections activating normally. `adid` does not
+appear to log `ADIGetIDMSRouting` on success, so the comparable signal is the
+**absence** of the failures the second host sees six times per run.
+
+### Five fabricated nulls in one session
+
+Every malformed or misdirected call today returned something that parsed as a
+clean negative result:
+
+| call | what it really was |
+| --- | --- |
+| `cfw update-environment` | exit 0, applied nothing (stale `PatchPlan.plist`) |
+| `input.tap {"label": …}` | rejected — it takes `x`/`y` only |
+| `input.type` into an unfocused field | swallowed; `Continue` stayed disabled |
+| retry loop with no `sleep` | 120 tries burned in ~1 s, all before boot |
+| `logs.syslog max_lines` 6000/8000/9000 | **rejected** — the limit is 5000 |
+| `--skip-first-boot` | machine parked in Setup; no blob, no meaning |
+
+The `max_lines` rejections were read as "no ADI errors found" and **published as
+a finding supporting this document's own conclusion** before being checked. A
+fabricated null that contradicts you gets caught; one that agrees with you does
+not.
+
+**Standing rule: never read an absence as a result without confirming the call
+succeeded and the trigger fired.** Both checks are one line each and both were
+skipped.
