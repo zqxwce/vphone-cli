@@ -2292,3 +2292,37 @@ while the service is failing, so it stays broken until provisioning recovers.
 `standard272` was deliberately left untouched for exactly this reason and
 remains the working reference: its `adi.pb` is intact and it produces no
 Anisette errors. **Do not delete `adi.pb` on a machine you still need.**
+
+### Addendum: the HTML 503 body is not evidence of an edge proxy
+
+The second host read the 503s from `MidService/startMachineProvisioning` as an
+"HTML error page (edge/proxy, not API)". That inference does not hold.
+`gsa.apple.com` serves HTML for its *own* errors. An unauthenticated POST from
+the host, to the same endpoint:
+
+```
+HTTP/1.1 401 Unauthorized
+Server: Apple
+Content-Type: text/html
+
+<html><head><title>401 Authorization Required</title></head>…
+```
+
+Same shape — HTML body, `Server: Apple`. So an HTML-bodied 503 is just how this
+service reports errors, and says nothing about a third-party edge. That makes
+the 503s more likely to be the provisioning service itself, which is the same
+direction the temporal A/B points.
+
+That POST also shows the egress reaches Apple cleanly: no throttling, no TLS
+interception, a well-formed 401 from Apple's own server.
+
+**Still open, and worth one cheap test:** both hosts share a network, so
+"Apple-side" and "something changed on this egress in the last 24 hours" are not
+fully separated. `minimal272` provisioned successfully from this exact egress on
+2 December and cannot today, so the network is not categorically bad — but a
+recent change on either side still fits. Retesting from an unrelated network (a
+phone hotspot is enough) separates them in minutes.
+
+Apple's public system status page does **not** settle it: it does not track GSA
+or MidService, and the only open incident today is Apple Cash. Absence of a
+listing there is not evidence either way.
