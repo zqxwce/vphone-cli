@@ -2506,3 +2506,62 @@ on disk both times. Worked around with
 filesystem. This nearly produced a false negative on the test above, which is a
 reminder that a null result from this pipeline needs its premise verified in the
 guest before it is believed.
+
+## The RE target is A30, not `-45052` (2026-12-03, correction)
+
+**Every statement in this document that names `-45052` (`0xFFFF5704`) as the
+failure, or as the thing an RE should chase, is wrong.** Lines 2275 and 2298
+above are the ones to disregard; they were written from early reports and
+repeated without being checked.
+
+`A4`/`A5 = 4294922244` is logged on **every** `com.apple.adid` peer connection,
+**including the one on which `ADIProvisioningStart` succeeds**. It is a
+per-connection status readout, not an operation result. Chasing it would have
+been days spent on the wrong function.
+
+The `adid` tag sequence separates the three cleanly:
+
+```
+A6 <adi.pb path> / A7: 2 / A4,A5: -45052   <- every connection, successes included
+A26, A27 - 1                               <- ProvisioningStart  (1 = ok)
+A28, A30, A30 - 0, A33                     <- ProvisioningEnd    (0 = fail) -> -43004
+```
+
+**The RE target is whatever `A30` is in `adid`/`libadi`** — the call that
+returns 0 at `ProvisioningEnd`.
+
+### `ADIGetIDMSRouting -45059` is the trigger, not a symptom
+
+It fires only *before* the start call, never between the start `200` and the
+finish:
+
+```
+ADIGetIDMSRouting failed! -45059   (x2)
+Kicking off Anisette provisioning....
+POST startMachineProvisioning  -> 200   ADIProvisioningStart succeeded!
+POST finishMachineProvisioning -> 200   ADIProvisioningEnd failed -43004
+```
+
+It is akd asking adid to route, adid being unable to because nothing is
+provisioned yet, and akd therefore starting provisioning. Expected on an
+unprovisioned device, and not a bad route being acted on.
+
+### The finish response is substantive, and the client had just parsed its sibling
+
+From akd's CFNetwork task summaries, same reused connection (`connection=4`,
+`reused=1`), 362 ms, clean `response_ended`:
+
+| call | req body | req bytes | status | resp bytes | adid verdict |
+| --- | --- | --- | --- | --- | --- |
+| `startMachineProvisioning` | 245 | 832 | `200` | 1414 | `ADIProvisioningStart succeeded!` |
+| `finishMachineProvisioning` | 659 | 1247 | `200` | **1593** | `ADIProvisioningEnd failed -43004` |
+
+Not empty, not truncated, not an error page — and **the same client parsed the
+1414-byte start response successfully seconds earlier on that same
+connection.** Every trivial explanation (dead endpoint, HTML error body,
+connection fault, parse-everything-fails) is excluded by that row above it.
+
+The server sent a substantive answer to `finishMachineProvisioning` and `adid`
+refused it. That is the failure, and it is a different class from the `503`.
+
+Captures on the second host: `~/vphone-adi-captures/2026-12-03/`.
