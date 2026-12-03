@@ -1990,3 +1990,85 @@ comparable across machines. The substantive question is narrowed but open: the
 candidate ECC signature is the inner ECDSA-SHA384 under a P-384 key matching
 `SIKPub`'s shape, and the next step is recovering what bytes it covers, which
 the plaintext GID blob makes tractable in a way the sealed SIK blob never was.
+
+## The premise was wrong: BAA does not block sign-in (2026-12-03)
+
+Everything above treats the `vmbaa` 400 as the thing standing between a vphone
+guest and an Apple Account. **It is not.** akd says so in as many words.
+
+### Driving the sheet to password entry
+
+`standard272`, screen awake and unlocked, Settings → Apple Account → Sign in
+Manually → type an address → Continue. The sheet advances to the password
+field with no device error, no attestation complaint and no "Unable to
+Activate". `ui.describe` before and after:
+
+```
+button  enabled=false  Continue          <- empty field
+element enabled=true   value=probe@example.com
+button  enabled=true   Continue          <- after typing
+```
+
+The address used throughout is `probe@example.com` — RFC 2606 reserved, so it
+belongs to nobody. No password was entered and no credential of any kind was
+requested or used.
+
+### What akd actually does
+
+A 55-second `logs.syslog` capture across the whole interaction (`.result.entries`,
+not `.result.lines`) shows the attestation work on the sign-in path:
+
+```
+Preferences  authkit/fetch-attestation-data-async
+Preferences  signpost BEGIN [63]: FetchAttestation
+akd          signpost BEGIN [51]: SignAndAttestation
+akd          signpost BEGIN [52]: BAASigning
+akd          signpost BEGIN [53]: VMHostBAASigning
+akd          signpost END   [53] 0.018749s: VMHostBAASigning  Error=…
+akd          signpost END   [52] 1.014720s: BAASigning
+akd          signpost END   [51] 1.019317s: SignAndAttestation
+Preferences  signpost END   [63] 1.021053s: FetchAttestation
+```
+
+`VMHostBAASigning` is the half that fails, in 19 ms. The host channel itself is
+healthy — the shim log shows `CreateVMHostKeyAttestationRequest` going out and
+the host returning `RKSignature` (70 bytes) and `RKCertification` (2282 bytes).
+It is the POST to `humb.apple.com/humbug/vmbaa` that comes back 400.
+
+And then akd's own words:
+
+```
+akd [core] Error getting attestations data - …29:ECC signature verification failed…
+akd [core] Anisette succeeded, but BAA failed. This is not expected.
+           Not blocking for error: …
+```
+
+**"Not blocking for error."** Anisette is the attestation AuthKit actually
+gates on, and it succeeds. BAA is best-effort.
+
+### The device is accepted by Apple
+
+Submitting the address reaches Apple's identity service and gets a real answer:
+
+```
+Preferences [core] No existing IdMS account for username probe@example.com
+akd         [core] No existing IdMS account for username probe@example.com
+akd  analytics  com.apple.authkit.authenticationStart  didSucceed = 1
+```
+
+`authenticationStart didSucceed = 1`, and IdMS answered the lookup correctly
+for an address that does not exist. The device was not refused.
+
+### Standing
+
+**Apple Account sign-in works in a vphone guest.** The flow runs from Settings
+to password entry, the device is accepted by IdMS, and the only remaining step
+is a real account's credentials — which belong to the user, and which this work
+neither needs nor should ever handle.
+
+The `vmbaa` rejection is real and still unexplained, but it is cosmetic for
+sign-in. It remains worth understanding for its own sake — anything that
+genuinely requires a BAA client certificate (rather than Anisette) will still
+hit it — but it is not the blocker this document spent its length assuming it
+was. The sections above stand as an accurate record of what the request
+contains and what has been ruled out; this section corrects what it costs.
