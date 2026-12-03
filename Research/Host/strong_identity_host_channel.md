@@ -2184,3 +2184,50 @@ Incidental: `att_sik.bin`, `att_uik.bin` and `att_uik_pending.bin` use the
 different, sealed envelope described earlier; their large trailing OCTET STRING
 is not DER (it starts `08 ef 35 c9 5a fb …`), so this verifier does not apply
 to them.
+
+## Narrowing the sign-in claim: ADI provisioning (2026-12-03, later)
+
+A third machine, built on a second Mac with a third ECID, reached the password
+field exactly as described above — but the sign-in itself failed, and the logs
+show a failure mode neither machine here produces:
+
+```
+ADIProvisioningStart succeeded!
+ADIProvisioningEnd failed. Error: -43004
+Error getting anisette data - AKAnisetteError -8004 {ADI -43004}
+ADIGetIDMSRouting failed! Error: -45059
+Unable to get Attestation data for AKDevice <iPhone17,3> <iPhone OS;27.2;24B119>
+```
+
+That report read this as contradicting the section above. It is not a
+contradiction — it is an **earlier** failure. In the capture from `standard272`
+there are zero ADI errors and three `Anisette succeeded` lines, and BAA is only
+attempted *after* Anisette succeeds. A machine whose ADI provisioning fails
+never reaches the BAA step at all, which is also why that capture contains no
+`vmbaa` lines. The two orderings are consistent; the third machine simply stops
+further up the chain.
+
+**The claim above is nonetheless too broad, and this narrows it.** Both machines
+tested here have long histories: prior activations, an OTA from an earlier
+build, and many sessions of use. Probing `standard272` now produces **no ADI
+provisioning traffic at all**, which is what an already-provisioned device looks
+like. The third machine was the first genuinely *fresh* guest anyone tested, and
+it fails at first-time ADI provisioning.
+
+So "two machines, two ECIDs, same outcome" is weaker evidence than it appeared:
+both machines were built on the same host, share ancestry, and carry
+accumulated identity state. The honest statement is:
+
+> Apple Account sign-in reaches password entry and IdMS accepts the device **on
+> a guest whose ADI is already provisioned**. Whether a fresh guest can provision
+> ADI at all is open, and is the next thing to settle.
+
+Two consequences for anyone testing this:
+
+1. **`No existing IdMS account for username …` is only trustworthy when Anisette
+   works.** With ADI broken, the lookup is degraded and may report "no account"
+   for an address that exists. Confirming whether a given address is real is
+   therefore the *wrong* next lever — it cannot separate the two causes.
+2. **Fix ADI first; it needs no account at all.** A sign-in test is only
+   meaningful once `ADIProvisioningEnd` succeeds. Until then, repeated attempts
+   risk rate-limiting or locking a real account while being unable to succeed.
