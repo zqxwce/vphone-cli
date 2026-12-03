@@ -359,3 +359,6 @@ VPhoneLaunchpad/Configuration/DevelopmentDeveloper.xcconfig
 
 # No Python in this repo (AGENTS.md standing check: git ls-files "*.py" is empty)
 *.py
+
+# Session scratch; never part of the repo (1.7 GB of binaries got in once)
+scratchpad/
