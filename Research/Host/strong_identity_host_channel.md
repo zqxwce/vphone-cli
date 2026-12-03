@@ -2730,3 +2730,64 @@ provisioning attempt there over a different egress. If it succeeds on a hotspot,
 the egress is the whole story.
 
 The `adid` RE is **not** justified: the binary demonstrably works here.
+
+## The egress was never shared, and the variable is identity history (2026-12-03)
+
+Two corrections to this document, one factual and one of framing.
+
+### The two hosts do not share an egress
+
+Asserted early here and used all day to argue that "Apple-side" and "this
+egress" could not be separated. **It was never checked, and it is false.**
+Measured on both hosts: different LAN subnets, different link types (Wi-Fi here,
+wired there) and **two different public egress addresses on two different
+providers**. (The addresses themselves are deliberately not recorded in this
+repository.)
+
+Every sentence in this document reasoning from a shared egress is void.
+
+### "Host-local" is the wrong frame; identity history is the variable
+
+The previous section concluded the failure was host-local to the second Mac.
+**That is contradicted by this document's own data:** `minimal272` fails on the
+host where `repro272` succeeds. Same host, so the host is not the variable.
+
+Lining all four up by what their identity has already attempted:
+
+| machine | host | identity history | result |
+| --- | --- | --- | --- |
+| `repro272` | this | brand new, never attempted | **provisions, 10 s** |
+| `standard272` | this | provisioned 2 Dec, blob intact | **works** (existing blob) |
+| `minimal272` | this | had a blob, deleted | fails |
+| `ios272` | second | ~10 failed attempts + 4 failed sign-ins today | fails |
+
+**A virgin identity provisions. An identity with a failed or abandoned
+provisioning history does not — on either host.** That also explains the shape
+called "tractable" above: `ADIProvisioningStart` succeeds and the 1593-byte
+`200` at `finishMachineProvisioning` is a *refusal* that `adid` declines to
+install, not a payload it fails to parse.
+
+### A process failure worth recording against this document's own advice
+
+This document warned early that repeatedly forcing provisioning risked inducing
+exactly a per-client block, and that the distinction would not come back once
+burned. That warning was then **withdrawn** — the attempt caps were lifted with
+"multiple attempts are fine now" — and `ios272` went on to accumulate ~10 failed
+attempts and 4 failed sign-ins.
+
+If the per-identity model holds, that advice helped poison the machine it was
+measuring. The caps were right and lifting them was wrong. **Reinstate them:**
+a machine under test gets one attempt, and a machine that has failed
+provisioning is suspect as a measuring instrument from then on.
+
+### The open test
+
+`freshid272`: a brand-new ECID on the second host, same recipe. (`vm config` has
+no ECID option, so a new identity requires a full `create`.)
+
+- **provisions** -> per-identity confirmed, the second host and its egress are
+  fine, and `ios272` is simply burned.
+- **fails** -> host or egress after all, and the second host needs a USB-tethered
+  phone, since it has no Wi-Fi hardware at all (`ifconfig en1` absent,
+  `ioreg -c IO80211Interface` 0 nodes; its `networksetup` Wi-Fi entry is stale
+  config for a card that isn't there).
